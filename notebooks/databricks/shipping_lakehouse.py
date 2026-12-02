@@ -34,6 +34,9 @@
 # MAGIC 5. Route episodes: the rerouting measurement in Spark SQL, matched to `route_shift`
 # MAGIC 6. The Red Sea: how many ships lost at Suez went round the Cape
 # MAGIC 7. Hormuz: a closure with no way around, and the Gulf ports inside and outside it
+# MAGIC 8. An early flag: a Spark ML forecast of next week's transits, and the weeks it flags
+# MAGIC 9. MLflow: the run, its metrics and the registered model
+# MAGIC 10. What the data does and doesn't say
 # MAGIC
 # MAGIC Run on **Serverless** compute (not a SQL warehouse). Widgets set the catalog, the schema, whether
 # MAGIC tables are written to Unity Catalog or kept as session views, and the dataset revision to read.
@@ -70,6 +73,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from functools import reduce
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import plotly.io as pio
@@ -77,6 +81,7 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 from huggingface_hub import HfApi, hf_hub_download
+from plotly.subplots import make_subplots
 
 ON_DATABRICKS = "dbutils" in globals()
 
@@ -212,12 +217,24 @@ def tiles(items):
     html(f"<div style='display:flex;flex-wrap:wrap;gap:12px;font-family:system-ui,sans-serif'>{cells}</div>")
 
 
+def num(v, spec: str = ".1f") -> str:
+    """A number for printed text, or 'n/a' when it is missing (None or NaN)."""
+    return "n/a" if v is None or pd.isna(v) else format(v, spec)
+
+
 # ---- the repo's reference module and its Spark SQL rebuild ----
 NOTEBOOK_DIR = os.getcwd()
 REPO_ROOT = os.path.abspath(os.path.join(NOTEBOOK_DIR, "..", ".."))
 for p in (REPO_ROOT, NOTEBOOK_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
+from flag_eval import (  # noqa: E402
+    event_windows,
+    false_flag_rate,
+    first_flags,
+    lower_band,
+    outside_windows,
+)
 from route_shift_spark import (  # noqa: E402
     assert_frames_match,
     measure_sql,
@@ -234,6 +251,7 @@ from src.ml.route_shift.episodes import (  # noqa: E402
     SETTLED,
     SHIP_TYPES,
     SIGNIFICANT,
+    YEAR,
     measure,
     transfers,
     weekly_transits,
@@ -665,6 +683,8 @@ red = {r["ship_type"]: r for r in sql("SELECT * FROM {gold_transfers} WHERE epis
 def ratio_tile(r) -> tuple[str, str]:
     """Tile value and note for one transfer row."""
     if r["ratio"] is None:
+        if r["route_change"] is None:
+            return "n/a", f"{ROUTE0} change unknown, so no ratio"
         return "n/a", f"{ROUTE0} change {r['route_change']:+.1f}/day is within noise, so no ratio"
     lo, hi = r["ratio"] - SIGNIFICANT * r["ratio_noise"], r["ratio"] + SIGNIFICANT * r["ratio_noise"]
     flag = "; not significant" if abs(r["ratio"]) < SIGNIFICANT * r["ratio_noise"] else ""
@@ -678,8 +698,8 @@ print(f"Red Sea episode from {RED.start}: {ALTS} ships gained per {ROUTE0} ship 
 for t in MAIN_TYPES:
     r = red[t]
     ratio = "n/a" if r["ratio"] is None else f"{r['ratio']:.2f} +/- {r['ratio_noise']:.2f}"
-    print(f"  {t:<10} ratio {ratio:<14} | {ROUTE0} {r['route_change']:+7.1f}/day | "
-          f"{ALTS} {r['alt_change']:+7.1f}/day")
+    print(f"  {t:<10} ratio {ratio:<14} | {ROUTE0} {num(r['route_change'], '+7.1f')}/day | "
+          f"{ALTS} {num(r['alt_change'], '+7.1f')}/day")
 
 lo_w = RED.start - timedelta(weeks=GAP_WEEKS + PRE_WEEKS + 16)
 hi_w = RED.start + timedelta(weeks=AFTER_WEEKS + 16)
@@ -718,7 +738,8 @@ show(fig, subtitle=f"From gold_weekly_transits. Measured change, all ships: {ROU
 # MAGIC ### Every episode: change, noise and timing
 # MAGIC One row per episode, chokepoint and ship type (container, tanker, dry bulk, all ships), from
 # MAGIC `gold_episode_shifts`. `verdict` is "real" when `|z|` reaches the threshold, "not significant"
-# MAGIC otherwise, and "change unknown" when the module gives no change. `half_weeks` and `most_weeks` are
+# MAGIC otherwise, "no noise level" when the placebos give no noise (so no `z`), and "change unknown" when
+# MAGIC the module gives no change. `half_weeks` and `most_weeks` are
 # MAGIC the weeks after the start at which the smoothed change first reached half and 90% of its final
 # MAGIC size; they are only given for real changes.
 # MAGIC
@@ -735,9 +756,15 @@ chg = sql(f"""
     FROM {{gold_episode_shifts}}
     WHERE ship_type IN ({', '.join(f"'{t}'" for t in MAIN_TYPES)})
 """).toPandas()
-chg["verdict"] = ["change unknown" if pd.isna(c) else "no noise level" if pd.isna(z)
-                  else "real" if abs(z) >= SIGNIFICANT else "not significant"
-                  for c, z in zip(chg["change"], chg["z"], strict=True)]
+
+
+def verdict(change, z) -> str:
+    """'change unknown', 'no noise level' (z is NaN), 'real' (|z| >= SIGNIFICANT) or 'not significant'."""
+    return ("change unknown" if pd.isna(change) else "no noise level" if pd.isna(z)
+            else "real" if abs(z) >= SIGNIFICANT else "not significant")
+
+
+chg["verdict"] = [verdict(c, z) for c, z in zip(chg["change"], chg["z"], strict=True)]
 ORDER = {"episode": {e.name: k for k, e in enumerate(EPISODES)}, "role": {"route": 0, "alternative": 1},
          "ship_type": {t: k for k, t in enumerate(MAIN_TYPES)}}
 chg = chg.sort_values(["episode", "role", "chokepoint", "ship_type"],
@@ -762,9 +789,10 @@ for name in ("bab_2026", "suez_return"):
 # MAGIC ## 7. Hormuz: a closure with no way around
 # MAGIC Every ship into or out of the Gulf passes the Strait of Hormuz, so `EPISODES` gives the Hormuz
 # MAGIC closure no alternative route and there is no transfer ratio. Its change at the strait comes from
-# MAGIC the same matched measurement. Hormuz uses the seasonal method for every ship type (chosen from the
-# MAGIC placebos), so the change is net of the same weeks a year earlier and can be larger than the level
-# MAGIC before. The plain mean over the settled weeks, from `gold_weekly_transits`, is shown next to it.
+# MAGIC the same matched measurement. Each ship type uses the method its placebos chose (the mix is printed
+# MAGIC below). A seasonal change is net of the same weeks a year earlier, so it can be larger than the
+# MAGIC level before. The plain mean over the settled weeks, from `gold_weekly_transits`, is shown next to
+# MAGIC it. A change with no noise level (no usable placebo starts) has no `z` and is labelled that way.
 
 # COMMAND ----------
 
@@ -785,25 +813,33 @@ hz = sql(f"""
 
 
 def hz_note(r) -> str:
-    sig = "not significant" if pd.isna(r["z"]) or abs(r["z"]) < SIGNIFICANT else "real"
-    return (f"noise {r['noise']:.1f}, z {r['z']:.1f}, {sig} ({r['method']})<br>"
-            f"before {r['before']:.1f}/day; weeks {SETTLED[0]}-{SETTLED[-1]} mean {r['settled_level']:.1f}/day")
+    return (f"noise {num(r['noise'])}, z {num(r['z'])}, {verdict(r['change'], r['z'])} ({r['method']})<br>"
+            f"before {num(r['before'])}/day; weeks {SETTLED[0]}-{SETTLED[-1]} mean {num(r['settled_level'])}/day")
 
 
-tiles([(f"Hormuz, {TYPE_LABEL[t]}: change in ships per day", f"{hz.loc[t, 'change']:+.1f}", hz_note(hz.loc[t]))
+tiles([(f"Hormuz, {TYPE_LABEL[t]}: change in ships per day", num(hz.loc[t, "change"], "+.1f"), hz_note(hz.loc[t]))
        for t in MAIN_TYPES])
 print(f"Hormuz closure from {HZ.start} (level settled by {HZ.end}): ships per day at {HZ.route[0]}")
 for t, r in hz.iterrows():
-    print(f"  {t:<14} before {r['before']:6.1f} | weeks {SETTLED[0]}-{SETTLED[-1]} mean {r['settled_level']:6.1f} | "
-          f"change {r['change']:+6.1f} | noise {r['noise']:5.1f} | z {r['z']:+6.1f} | {r['method']}")
+    print(f"  {t:<14} before {num(r['before'], '6.1f')} | weeks {SETTLED[0]}-{SETTLED[-1]} mean "
+          f"{num(r['settled_level'], '6.1f')} | change {num(r['change'], '+6.1f')} | noise {num(r['noise'], '5.1f')} | "
+          f"z {num(r['z'], '+6.1f')} | {verdict(r['change'], r['z'])} | {r['method']}")
+mix = hz["method"].value_counts()
+print("method chosen by the placebos at Hormuz: " + ", ".join(
+    f"{m} for {n} of {len(hz)} ship types ({', '.join(hz.index[hz['method'] == m])})" for m, n in mix.items()))
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC ### The ports lens: Gulf ports inside and outside the strait
-# MAGIC An independent check from a different table. If the strait closed, ports inside the Gulf should go
-# MAGIC quiet and ports outside it should not. Weekly port calls from `bronze_port_weekly` (complete weeks
-# MAGIC only, from 2025-10-01), joined to `bronze_port_profiles` for each port's longitude.
+# MAGIC An independent check from a different table. If the strait closed, the expectation is that ports
+# MAGIC inside the Gulf go quiet and ports outside it do not; the numbers below test that rather than assume
+# MAGIC it. Weekly port calls from `bronze_port_weekly` (complete weeks only, from 2025-10-01), joined to
+# MAGIC `bronze_port_profiles` for each port's longitude.
+# MAGIC
+# MAGIC To judge a change against normal swings, the table also gives each group's lowest and highest week
+# MAGIC before the closure and the spread (standard deviation) of its week-to-week % change then. A group
+# MAGIC "held up" if its mean calls per week during the closure stayed within or above that before range.
 # MAGIC
 # MAGIC The inside / outside rules are copied from `notebooks/shipping_eda.ipynb`, section 5d, "Check 2:
 # MAGIC ports inside vs. outside the strait" (code cell id `17d41612`): Qatar, Kuwait, Bahrain and Iraq
@@ -860,10 +896,24 @@ periods = spark.sql(f"""
 """).toPandas().set_index("area").loc[AREAS]
 periods["closure_vs_before_pct"] = 100 * (periods["closure"] / periods["before"] - 1)
 periods["after_vs_before_pct"] = 100 * (periods["after_end"] / periods["before"] - 1)
+wk = weekly_area.assign(week_start=pd.to_datetime(weekly_area["week_start"])).sort_values("week_start")
+bw = wk[wk["week_start"] < pd.Timestamp(HZ.start)].groupby("area")["calls"]
+periods = periods.join(bw.agg(before_min="min", before_max="max"))
+periods["before_weekly_change_sd_pct"] = bw.apply(lambda s: 100 * s.pct_change().std())
+periods["closure_vs_before_range"] = [
+    "below" if r["closure"] < r["before_min"] else "above" if r["closure"] > r["before_max"] else "within"
+    for _, r in periods.iterrows()]
 print(f"\nport calls per week | before: 2025-10-01 to {HZ.start - timedelta(days=1)} | closure: {HZ.start} to "
       f"{HZ.end - timedelta(days=1)} (episode start to end in EPISODES) | after_end: {HZ.end} to the week of "
       f"{weekly_area['week_start'].max()}")
 table(periods.round(0).reset_index(), n=len(periods))
+for side in ("inside", "outside"):
+    p = periods.loc[[a for a in AREAS if a.startswith(side)]]
+    below = [f"{a.split(': ', 1)[1]} ({r['closure_vs_before_pct']:+.0f}%)" for a, r in p.iterrows()
+             if r["closure_vs_before_range"] == "below"]
+    held = len(p) - len(below)
+    print(f"{side} groups: {held} of {len(p)} held up (closure mean within or above the before range); "
+          f"below it: {', '.join(below) or 'none'}")
 
 fig = go.Figure()
 for k, area in enumerate(AREAS):
@@ -881,3 +931,480 @@ outside = periods.loc[[a for a in AREAS if a.startswith("outside")], "closure_vs
 show(fig, height=520, subtitle=(
     f"From bronze_port_weekly. During the closure, inside groups changed by {inside.min():+.0f}% to "
     f"{inside.max():+.0f}% against before; outside groups by {outside.min():+.0f}% to {outside.max():+.0f}%."))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 8. An early flag: could weekly transits have flagged a disruption?
+# MAGIC The rerouting measurement looks back at known episodes. This section asks a forward question. A
+# MAGIC model forecasts next week's traffic at each chokepoint, and a week is **flagged** when the actual
+# MAGIC count falls well below the forecast. Did the flags fire in the episodes, and how late? How often
+# MAGIC do they fire when nothing listed in `EPISODES` was going on?
+# MAGIC
+# MAGIC The rules were fixed in the design before any result was seen, and nothing here is tuned to them:
+# MAGIC - **Target**: `log1p` of the week's mean daily transits for all ships (`ship_type = 'total'`), from
+# MAGIC   `gold_weekly_transits`. One model for all 28 chokepoints.
+# MAGIC - **Features**: the same value 1, 2, 3, 4 and 52 weeks earlier, the week of the year, and the
+# MAGIC   chokepoint. The lags come from joining the table to itself on a week index, so a missing week
+# MAGIC   stays missing instead of the week before it sliding into its place. A row needs its own value and
+# MAGIC   last week's. A missing older lag is filled with last week's value, and an indicator column says
+# MAGIC   so. The forecast for a week uses only the weeks before it.
+# MAGIC - **Splits by time, never random**: fit on weeks before 2022-07-04; score the next year (2022-07-04
+# MAGIC   to 2023-07-02) to set the band; refit on every week before 2023-07-03; test from 2023-07-03. The
+# MAGIC   band never sees a test week.
+# MAGIC - **Band and flags**: error = actual - forecast, on the log scale. The lower band is the 2.5%
+# MAGIC   quantile of the band year's errors (one side of a 95% band). A test week is flagged when its
+# MAGIC   error is below the band. Only drops are flagged.
+# MAGIC - **Baseline**: seasonal naive, the same week a year earlier (lag 52). Model and baseline are
+# MAGIC   compared on the same test weeks (those with a known lag 52), by MAE and RMSE on the log scale.
+# MAGIC   The wording follows MAE: "beats" when the model's is at least 5% lower, "loses to" when at least
+# MAGIC   5% higher, "is about the same as" in between.
+# MAGIC - **Event windows**: each test episode's `affected()` range at each of its chokepoints (printed
+# MAGIC   below). Test episodes: panama_drought, red_sea, hormuz, bab_2026, suez_return.
+# MAGIC - **False-flag rate** = flagged chokepoint-weeks outside every window / all chokepoint-weeks
+# MAGIC   outside the windows, over all 28 chokepoints in the test period. Every flag outside a window is
+# MAGIC   listed, because some may be real events that `EPISODES` does not list.
+
+# COMMAND ----------
+
+FLAG_TYPE = "total"
+FIT_END, BAND_END, TEST_START = date(2022, 7, 4), date(2023, 7, 2), date(2023, 7, 3)
+BAND_Q = 0.025
+TEST_EPISODES = ["panama_drought", "red_sea", "hormuz", "bab_2026", "suez_return"]
+LAGS = [1, 2, 3, 4, YEAR]
+FILLED = [k for k in LAGS if k != 1]
+NAIVE, NAIVE_MISSING = f"lag_{YEAR}", f"lag_{YEAR}_missing"
+FEATS_NUM = [f"lag_{k}" for k in LAGS] + ["week_of_year"] + [f"lag_{k}_missing" for k in FILLED]
+EP = {e.name: e for e in EPISODES}
+assert set(TEST_EPISODES) <= set(EP) and TEST_START == BAND_END + timedelta(days=1)
+
+lag_cols = ",\n           ".join(
+    "l1.y AS lag_1" if k == 1 else f"COALESCE(l{k}.y, l1.y) AS lag_{k}, CAST(l{k}.y IS NULL AS INT) AS lag_{k}_missing"
+    for k in LAGS)
+lag_joins = "\n    ".join(
+    f"LEFT JOIN wk AS l{k} ON l{k}.chokepoint = t.chokepoint AND l{k}.week_idx = t.week_idx - {k}" for k in LAGS)
+feats = land(sql(f"""
+    WITH wk AS (
+        SELECT chokepoint, week_start, log1p(transits) AS y,
+               CAST(datediff(week_start, (SELECT MIN(week_start) FROM {{gold_weekly_transits}})) / 7 AS INT) AS week_idx
+        FROM {{gold_weekly_transits}}
+        WHERE ship_type = '{FLAG_TYPE}'
+    )
+    SELECT t.chokepoint, t.week_start, t.y AS target, weekofyear(t.week_start) AS week_of_year,
+           {lag_cols}
+    FROM wk AS t
+    {lag_joins}
+    WHERE t.y IS NOT NULL AND l1.y IS NOT NULL
+"""), "gold_flag_features",
+    "Early-flag model features: log1p weekly mean daily transits (all ships) per chokepoint, with lags "
+    "1-4 and 52 joined on a week index (missing older lags filled with lag 1 and flagged)",
+    cluster_by=["chokepoint"])
+
+q = sql(f"""
+    SELECT COUNT(*) AS n_rows, COUNT(DISTINCT chokepoint, week_start) AS n_keys,
+           COUNT(DISTINCT chokepoint) AS n_chokepoints,
+           (SELECT COUNT(*) FROM {{gold_weekly_transits}} WHERE ship_type = '{FLAG_TYPE}') AS n_gold,
+           SUM(IF(week_start < DATE'{FIT_END}', 1, 0)) AS n_fit,
+           SUM(IF(week_start BETWEEN DATE'{FIT_END}' AND DATE'{BAND_END}', 1, 0)) AS n_band,
+           SUM(IF(week_start < DATE'{TEST_START}', 1, 0)) AS n_refit,
+           SUM(IF(week_start >= DATE'{TEST_START}', 1, 0)) AS n_test,
+           MIN(week_start) AS first_week, MAX(week_start) AS last_week,
+           {', '.join(f'SUM(lag_{k}_missing) AS filled_{k}' for k in FILLED)}
+    FROM {{gold_flag_features}}
+""").first()
+assert q["n_keys"] == q["n_rows"], "duplicate (chokepoint, week_start) in gold_flag_features"
+assert q["n_chokepoints"] == 28, f"expected 28 chokepoints, got {q['n_chokepoints']}"
+assert not {"year", "month"} & set(feats.columns)
+LAST_WEEK = q["last_week"]
+print(f"gold_flag_features: {q['n_rows']:,} chokepoint-weeks ({q['first_week']} to {LAST_WEEK}); "
+      f"{q['n_gold'] - q['n_rows']:,} of {q['n_gold']:,} gold weeks dropped for having no value the week before")
+print("older lags filled with lag 1: " + ", ".join(f"lag {k}: {q[f'filled_{k}']:,}" for k in FILLED))
+print(f"fit:   weeks before {FIT_END}: {q['n_fit']:,} rows")
+print(f"band:  {FIT_END} to {BAND_END}: {q['n_band']:,} rows (their errors set the band)")
+print(f"refit: weeks before {TEST_START}: {q['n_refit']:,} rows")
+print(f"test:  {TEST_START} to {LAST_WEEK}: {q['n_test']:,} rows")
+for name in TEST_EPISODES:
+    lo, hi = EP[name].affected()
+    print(f"  window {name:<15} {lo} to {hi} at {', '.join(EP[name].chokepoints())}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Fit, then the test weeks against the seasonal-naive baseline
+# MAGIC A Spark ML pipeline: `StringIndexer` and `OneHotEncoder` for the chokepoint, `VectorAssembler`,
+# MAGIC then `GBTRegressor` (gradient-boosted trees, default settings, seed 42). Some Serverless versions
+# MAGIC cannot run Spark ML; there the notebook prints why and fits scikit-learn's
+# MAGIC `HistGradientBoostingRegressor` on the same features instead. The engine used is printed.
+# MAGIC
+# MAGIC The error table has one row per chokepoint that a test episode touches, one for all the other
+# MAGIC chokepoints together, and one overall. A log error of 0.10 is roughly a 10% miss.
+
+# COMMAND ----------
+
+KEEP = ["chokepoint", "week_start", "target", NAIVE, NAIVE_MISSING]
+SPLITS = {"fit": feats.filter(F.col("week_start") < F.lit(FIT_END)),
+          "band": feats.filter(F.col("week_start").between(F.lit(FIT_END), F.lit(BAND_END))),
+          "refit": feats.filter(F.col("week_start") < F.lit(TEST_START)),
+          "test": feats.filter(F.col("week_start") >= F.lit(TEST_START))}
+
+
+def fit_spark_ml(train: SparkDF, score: SparkDF):
+    """Fit the Spark ML pipeline on train; return (model, forecasts for score as pandas, model settings)."""
+    from pyspark.ml import Pipeline
+    from pyspark.ml.feature import OneHotEncoder, StringIndexer, VectorAssembler
+    from pyspark.ml.regression import GBTRegressor
+    gbt = GBTRegressor(featuresCol="features", labelCol="target", seed=42)
+    pm = Pipeline(stages=[
+        StringIndexer(inputCol="chokepoint", outputCol="chokepoint_ix", handleInvalid="keep"),
+        OneHotEncoder(inputCol="chokepoint_ix", outputCol="chokepoint_oh", handleInvalid="keep"),
+        VectorAssembler(inputCols=["chokepoint_oh", *FEATS_NUM], outputCol="features"),
+        gbt,
+    ]).fit(train)
+    pred = pm.transform(score).select(*KEEP, F.col("prediction").alias("forecast")).toPandas()
+    params = {"maxIter": gbt.getMaxIter(), "maxDepth": gbt.getMaxDepth(), "stepSize": gbt.getStepSize(),
+              "maxBins": gbt.getMaxBins(), "subsamplingRate": gbt.getSubsamplingRate(),
+              "lossType": gbt.getLossType(), "seed": 42}
+    return pm, pred, params
+
+
+def fit_sklearn(train: SparkDF, score: SparkDF):
+    """The fallback: the same features through scikit-learn on pandas."""
+    from sklearn.compose import ColumnTransformer
+    from sklearn.ensemble import HistGradientBoostingRegressor
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import OneHotEncoder as SkOHE
+    cols = ["chokepoint", *FEATS_NUM]
+    tr = train.select(*cols, "target").toPandas()
+    hgb = HistGradientBoostingRegressor(random_state=42)
+    sk = make_pipeline(
+        ColumnTransformer([("chokepoint", SkOHE(handle_unknown="ignore", sparse_output=False), ["chokepoint"])],
+                          remainder="passthrough"),
+        hgb,
+    ).fit(tr[cols], tr["target"])
+    pred = score.select(*KEEP, *[c for c in cols if c not in KEEP]).toPandas()
+    pred["forecast"] = sk.predict(pred[cols])
+    return sk, pred[[*KEEP, "forecast"]], hgb.get_params()
+
+
+t0 = time.time()
+try:
+    _, band_pred, MODEL_PARAMS = fit_spark_ml(SPLITS["fit"], SPLITS["band"])
+    ENGINE, fit = "Spark ML GBTRegressor", fit_spark_ml
+except Exception as e:  # Serverless before environment 4 has no pyspark.ml under Spark Connect
+    print(f"Spark ML unavailable here ({type(e).__name__}: {str(e)[:160]}); falling back to scikit-learn")
+    _, band_pred, MODEL_PARAMS = fit_sklearn(SPLITS["fit"], SPLITS["band"])
+    ENGINE, fit = "scikit-learn HistGradientBoostingRegressor (fallback)", fit_sklearn
+model, test_pred, _ = fit(SPLITS["refit"], SPLITS["test"])
+for p in (band_pred, test_pred):
+    p["week_start"] = pd.to_datetime(p["week_start"]).dt.date
+    p["error"] = p["target"] - p["forecast"]
+test_pred = test_pred.sort_values(["chokepoint", "week_start"]).reset_index(drop=True)
+assert FIT_END <= band_pred["week_start"].min() and band_pred["week_start"].max() <= BAND_END
+assert test_pred["week_start"].min() >= TEST_START
+print(f"engine: {ENGINE} | fitted twice in {time.time() - t0:.0f}s | settings: "
+      + ", ".join(f"{k}={v}" for k, v in MODEL_PARAMS.items() if k in
+                  ("maxIter", "maxDepth", "stepSize", "max_iter", "max_depth", "learning_rate", "max_leaf_nodes")))
+
+
+def mae_rmse(e) -> tuple[float, float]:
+    e = np.asarray(e, dtype=float)
+    return float(np.mean(np.abs(e))), float(np.sqrt(np.mean(e ** 2)))
+
+
+def compare(model_mae: float, naive_mae: float) -> str:
+    rel = model_mae / naive_mae - 1
+    return "beats" if rel <= -0.05 else "loses to" if rel >= 0.05 else "is about the same as"
+
+
+EVENT_CPS = list(dict.fromkeys(cp for n in TEST_EPISODES for cp in EP[n].chokepoints()))
+n_other = test_pred.loc[~test_pred["chokepoint"].isin(EVENT_CPS), "chokepoint"].nunique()
+OTHER = f"the other {n_other} chokepoints"
+test_pred["group"] = np.where(test_pred["chokepoint"].isin(EVENT_CPS), test_pred["chokepoint"], OTHER)
+rows = []
+for g, d in [("all chokepoints", test_pred), *[(g, test_pred[test_pred["group"] == g]) for g in [*EVENT_CPS, OTHER]]]:
+    both = d[d[NAIVE_MISSING] == 0]
+    m_mae, m_rmse = mae_rmse(both["error"])
+    n_mae, n_rmse = mae_rmse(both["target"] - both[NAIVE])
+    rows.append({"group": g, "test_weeks": len(d), "weeks_with_lag_52": len(both),
+                 "model_mae": m_mae, "naive_mae": n_mae, "model_rmse": m_rmse, "naive_rmse": n_rmse,
+                 "model_mae_all_weeks": mae_rmse(d["error"])[0],
+                 "model_vs_naive": compare(m_mae, n_mae) if len(both) else "no common weeks"})
+METRICS = pd.DataFrame(rows)
+table(METRICS.round(3), n=len(METRICS))
+ALL = METRICS.iloc[0]
+BAND_MAE = mae_rmse(band_pred["error"])[0]
+print(f"test {TEST_START} to {LAST_WEEK}, {int(ALL['weeks_with_lag_52']):,} chokepoint-weeks with a known lag 52: "
+      f"the model (MAE {ALL['model_mae']:.3f}, RMSE {ALL['model_rmse']:.3f}) {ALL['model_vs_naive']} the "
+      f"seasonal-naive baseline (MAE {ALL['naive_mae']:.3f}, RMSE {ALL['naive_rmse']:.3f}), log scale")
+print(f"  a typical miss of about {100 * np.expm1(ALL['model_mae']):.0f}% for the model and "
+      f"{100 * np.expm1(ALL['naive_mae']):.0f}% for the baseline; model MAE on all {int(ALL['test_weeks']):,} test "
+      f"weeks {ALL['model_mae_all_weeks']:.3f}; on the band year {BAND_MAE:.3f}")
+verbs = METRICS.iloc[1:]["model_vs_naive"].value_counts()
+print(f"  by group ({len(METRICS) - 1}): the model " + ", ".join(f"{verb} the baseline in {n}" for verb, n in verbs.items()))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### The flags: how late in each episode, and how often outside them
+# MAGIC The band comes from the band-year errors only. The first table gives, for each test episode and
+# MAGIC chokepoint, the first flagged week in the episode's window and how many weeks after the episode's
+# MAGIC start it came (negative = before the listed start, inside the window's lead weeks). `measured`
+# MAGIC is the all-ship change from `gold_episode_shifts`. A drop-only flag can only catch a chokepoint
+# MAGIC whose traffic fell, so rows where traffic rose (the Cape during the Red Sea attacks, Suez when
+# MAGIC ships return) are expected to stay unflagged.
+# MAGIC
+# MAGIC Then the false-flag rate with its counts, and every flag outside the windows.
+
+# COMMAND ----------
+
+BAND = lower_band(band_pred["error"].to_numpy(), BAND_Q)
+WINDOWS = event_windows(EPISODES, TEST_EPISODES)
+cps, weeks = test_pred["chokepoint"].tolist(), test_pred["week_start"].tolist()
+test_pred["flagged"] = test_pred["error"].to_numpy() < BAND
+test_pred["outside"] = outside_windows(cps, weeks, WINDOWS)
+FF_RATE, FF_K, FF_N = false_flag_rate(test_pred["flagged"].to_numpy(), test_pred["outside"].to_numpy())
+print(f"lower band: error < {BAND:.3f} (log scale), i.e. actual more than {100 * -np.expm1(BAND):.0f}% below the "
+      f"forecast | the {BAND_Q:.1%} quantile of {len(band_pred):,} band-year errors")
+
+FIRST = pd.DataFrame(first_flags(cps, weeks, test_pred["flagged"].to_numpy(), EPISODES, TEST_EPISODES))
+FIRST["weeks_after_start"] = pd.to_numeric(FIRST["weeks_after_start"]).astype("Int64")
+in_window = []
+for _, r in FIRST.iterrows():
+    lo, hi = EP[r["episode"]].affected()
+    d = test_pred[(test_pred["chokepoint"] == r["chokepoint"]) & (test_pred["week_start"] >= lo)
+                  & (test_pred["week_start"] <= hi)]
+    in_window.append((f"{lo} to {hi}", len(d), int(d["flagged"].sum())))
+FIRST["window"], FIRST["weeks_scored"], FIRST["flags_in_window"] = zip(*in_window, strict=True)
+tot = sql("SELECT episode, chokepoint, change, z FROM {gold_episode_shifts} WHERE ship_type = 'total'").toPandas()
+FIRST = FIRST.merge(tot, on=["episode", "chokepoint"], how="left")
+FIRST["measured"] = [("real drop" if c < 0 else "real rise") if verdict(c, z) == "real" else verdict(c, z)
+                     for c, z in zip(FIRST["change"], FIRST["z"], strict=True)]
+FIRST_COLS = ["episode", "chokepoint", "start", "window", "measured", "change", "weeks_scored", "flags_in_window",
+              "first_flag", "weeks_after_start"]
+table(FIRST[FIRST_COLS].round({"change": 1}), n=len(FIRST))
+
+drops = FIRST[FIRST["measured"] == "real drop"]
+caught = drops[drops["first_flag"].notna()]
+rest = FIRST[FIRST["measured"] != "real drop"]
+lags = caught["weeks_after_start"].astype(int)
+print(f"real drops (all ships): {len(caught)} of {len(drops)} chokepoint-episodes flagged"
+      + (f", first flag {lags.min()} to {lags.max()} weeks after the start (median {lags.median():g})"
+         if len(caught) else ""))
+for _, r in drops.iterrows():
+    when = ("never flagged" if pd.isna(r["first_flag"])
+            else f"first flag {r['first_flag']} ({r['weeks_after_start']} week"
+                 f"{'' if abs(r['weeks_after_start']) == 1 else 's'} after the start)")
+    print(f"  {r['episode']:<15} {r['chokepoint']:<22} change {r['change']:+.1f}/day | {when}")
+print(f"no measured real drop: {int(rest['first_flag'].notna().sum())} of {len(rest)} chokepoint-episodes flagged "
+      f"anyway ({', '.join(sorted(set(rest['measured'])))})")
+print(f"\nfalse-flag rate: {FF_K} flagged of {FF_N:,} chokepoint-weeks outside every window = {FF_RATE:.2%}")
+
+OUT = test_pred[test_pred["flagged"] & test_pred["outside"]].copy()
+OUT["actual_per_day"] = np.expm1(OUT["target"])
+OUT["forecast_per_day"] = np.expm1(OUT["forecast"])
+OUT["vs_forecast_pct"] = 100 * np.expm1(OUT["error"])
+OUT_COLS = ["chokepoint", "week_start", "actual_per_day", "forecast_per_day", "vs_forecast_pct"]
+print(f"every flag outside the windows ({len(OUT)}), by chokepoint: "
+      + (", ".join(f"{cp} {n}" for cp, n in OUT["chokepoint"].value_counts().items()) or "none"))
+table(OUT[OUT_COLS].round(1), n=max(len(OUT), 1))
+
+scores = land(spark.createDataFrame(
+    test_pred[["chokepoint", "week_start", "target", "forecast", "error", "flagged", "outside"]]
+    .rename(columns={"target": "actual"}),
+    schema="chokepoint STRING, week_start DATE, actual DOUBLE, forecast DOUBLE, error DOUBLE, "
+           "flagged BOOLEAN, outside BOOLEAN"),
+    "gold_flag_scores",
+    "Early-flag model test weeks: actual and forecast log1p mean daily transits (all ships), error, "
+    "whether the week was flagged (error below the band-year 2.5% quantile) and whether it lies outside "
+    "every test episode window", cluster_by=["chokepoint"])
+q = scores.agg(F.count("*").alias("n"), F.sum(F.col("flagged").cast("int")).alias("k")).first()
+assert q["n"] == len(test_pred) and q["k"] == int(test_pred["flagged"].sum()), "gold_flag_scores differs from the scores"
+print(f"gold_flag_scores: {q['n']:,} rows, {q['k']} flagged")
+
+# COMMAND ----------
+
+CHART_CPS = ["Suez Canal", "Strait of Hormuz"]
+fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.1, subplot_titles=CHART_CPS)
+for row, cp in enumerate(CHART_CPS, 1):
+    d = test_pred[test_pred["chokepoint"] == cp]
+    x = pd.to_datetime(d["week_start"])
+    first = row == 1
+    fig.add_trace(go.Scatter(x=x, y=np.expm1(d["forecast"] + BAND), mode="lines", name="lower band",
+                             line=dict(color=MUTED, width=1, dash="dot"), legendgroup="band", showlegend=first),
+                  row=row, col=1)
+    fig.add_trace(go.Scatter(x=x, y=np.expm1(d["forecast"]), mode="lines", name="forecast", fill="tonexty",
+                             fillcolor="rgba(168,166,158,0.22)", line=dict(color=PALETTE[0], width=1.5),
+                             legendgroup="forecast", showlegend=first), row=row, col=1)
+    fig.add_trace(go.Scatter(x=x, y=np.expm1(d["target"]), mode="lines", name="actual",
+                             line=dict(color=INK, width=1.8), legendgroup="actual", showlegend=first), row=row, col=1)
+    f = d[d["flagged"]]
+    fig.add_trace(go.Scatter(x=pd.to_datetime(f["week_start"]), y=np.expm1(f["target"]), mode="markers",
+                             name="flagged week", marker=dict(color=NEG, size=9, symbol="circle-open", line=dict(width=2)),
+                             legendgroup="flag", showlegend=first), row=row, col=1)
+    for name in TEST_EPISODES:
+        if cp in EP[name].chokepoints():
+            lo, hi = EP[name].affected()
+            fig.add_vrect(x0=max(lo, TEST_START), x1=min(hi, LAST_WEEK), fillcolor=NEUTRAL, opacity=0.15,
+                          line_width=0, annotation_text=name, annotation_position="top left",
+                          annotation_font=dict(size=11, color=INK2), row=row, col=1)
+    fig.update_yaxes(title_text="ships per day", row=row, col=1)
+n_cp = {cp: int(test_pred.loc[test_pred["chokepoint"] == cp, "flagged"].sum()) for cp in CHART_CPS}
+fig.update_layout(title="One-week-ahead forecast and flags, test period")
+show(fig, height=640, subtitle=(
+    f"{ENGINE}; all ships, weekly mean. Grey bands: test episode windows. Flagged weeks: "
+    + ", ".join(f"{cp} {n}" for cp, n in n_cp.items())
+    + f".<br>A week is flagged when it is more than {100 * -np.expm1(BAND):.0f}% below the forecast "
+      f"(log scale, band-year {BAND_Q:.1%} quantile)."))
+FLAG_FIG = fig
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 9. MLflow: the run, its metrics and the registered model
+# MAGIC The run records the splits, features, engine and band quantile as parameters; the errors (model and
+# MAGIC baseline, overall and per group), the band, the false-flag rate and the flag counts as metrics; and
+# MAGIC the chart and tables as files. On Databricks it goes to the experiment
+# MAGIC `/Users/<you>/shipping_chokepoint_flags`, and the refitted model is registered in Unity Catalog as
+# MAGIC `chokepoint_forecaster` in this notebook's schema. Locally the run goes to a scratch file store and
+# MAGIC nothing is registered. Each step that can fail on a given runtime (logging a Spark model, the
+# MAGIC registry) prints what happened and lets the notebook carry on.
+
+# COMMAND ----------
+
+MODEL_INFO, RUN_ID, REGISTERED = None, None, None
+
+
+def slug(s: str) -> str:
+    return "".join(c if c.isalnum() else "_" for c in s.lower()).strip("_")
+
+
+try:
+    import mlflow
+except ImportError:
+    mlflow = None
+    print("mlflow not installed here: run not logged")
+if mlflow is not None:
+    try:
+        if ON_DATABRICKS:
+            mlflow.set_tracking_uri("databricks")
+            user = spark.sql("SELECT current_user()").first()[0]
+            EXPERIMENT = f"/Users/{user}/shipping_chokepoint_flags"
+        else:
+            os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")  # local runs only; Databricks tracks the run
+            mlflow.set_tracking_uri("file:" + os.path.join(tempfile.gettempdir(), "shipping_mlruns_local"))
+            EXPERIMENT = "shipping_chokepoint_flags"
+        mlflow.set_experiment(EXPERIMENT)
+        with mlflow.start_run(run_name="chokepoint_early_flag") as run:
+            RUN_ID = run.info.run_id
+            mlflow.log_params({
+                "engine": ENGINE, "target": f"log1p mean daily transits, ship_type={FLAG_TYPE}",
+                "features": ", ".join(["chokepoint (one-hot)", *FEATS_NUM]),
+                "fit_weeks": f"before {FIT_END}", "band_weeks": f"{FIT_END} to {BAND_END}",
+                "refit_weeks": f"before {TEST_START}", "test_weeks": f"{TEST_START} to {LAST_WEEK}",
+                "band_quantile": BAND_Q, "test_episodes": ", ".join(TEST_EPISODES), "hf_revision": HF_SHA,
+                **{f"model_{k}": v for k, v in MODEL_PARAMS.items()},
+            })
+            metrics = {"band_lower_log": BAND, "false_flag_rate": FF_RATE, "n_flags": int(test_pred["flagged"].sum()),
+                       "n_flags_outside": FF_K, "n_weeks_outside": FF_N, "n_test_weeks": len(test_pred),
+                       "band_year_mae_model": BAND_MAE, "real_drops_flagged": len(caught), "real_drops": len(drops)}
+            for _, r in METRICS.iterrows():
+                g = "all" if r["group"] == "all chokepoints" else slug(r["group"])
+                for m in ("model_mae", "naive_mae", "model_rmse", "naive_rmse"):
+                    metrics[f"test_{m}_{g}"] = r[m]
+            mlflow.log_metrics({k: float(v) for k, v in metrics.items()})
+            mlflow.log_figure(FLAG_FIG, "flags_suez_hormuz.html")
+            mlflow.log_text(FIRST[FIRST_COLS].to_csv(index=False), "first_flags.csv")
+            mlflow.log_text(OUT[OUT_COLS].to_csv(index=False), "out_of_window_flags.csv")
+            mlflow.log_text(METRICS.to_csv(index=False), "errors_by_group.csv")
+            try:
+                from mlflow.models import infer_signature
+                x_sample = SPLITS["test"].select("chokepoint", *FEATS_NUM).limit(5).toPandas()
+                sig = infer_signature(x_sample, test_pred["forecast"].to_numpy()[:len(x_sample)])
+                if ENGINE.startswith("Spark"):
+                    import mlflow.spark
+                    MODEL_INFO = mlflow.spark.log_model(
+                        model, "model", signature=sig,
+                        dfs_tmpdir=f"{LANDING}/_mlflow_tmp" if WRITE_DELTA else None)
+                else:
+                    import mlflow.sklearn
+                    MODEL_INFO = mlflow.sklearn.log_model(model, "model", signature=sig)
+                print(f"model logged: {MODEL_INFO.model_uri}")
+            except Exception as e:  # e.g. Spark model writes need Hadoop natives on Windows, or a volume on Serverless
+                print(f"model not logged ({type(e).__name__}: {str(e)[:200]}); the run keeps its "
+                      "parameters, metrics and files")
+        print(f"MLflow run logged: {RUN_ID} | experiment {EXPERIMENT} | {len(metrics)} metrics")
+    except Exception as e:  # the tracking server or the experiment path refused the run
+        print(f"MLflow run not logged ({type(e).__name__}: {str(e)[:200]})")
+
+if MODEL_INFO is None:
+    print("model registration skipped: no model was logged")
+elif not ON_DATABRICKS:
+    print("model registration skipped: local run (the Unity Catalog registry is on Databricks only)")
+elif not WRITE_DELTA:
+    print("model registration skipped: Delta writes are off, so there is no Unity Catalog schema to register into")
+else:
+    try:
+        mlflow.set_registry_uri("databricks-uc")
+        mv = mlflow.register_model(MODEL_INFO.model_uri, N("chokepoint_forecaster"))
+        REGISTERED = f"{N('chokepoint_forecaster')} version {mv.version}"
+        print(f"registered {REGISTERED}")
+    except Exception as e:
+        print(f"model registration failed ({type(e).__name__}: {str(e)[:200]}); the run and its model are "
+              "logged but not registered")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 10. What the data does and doesn't say
+# MAGIC The findings below are printed from this run's tables, not typed in, so they follow the data.
+
+# COMMAND ----------
+
+print("Rerouting (Spark SQL, matched to route_shift within 1e-9):")
+for t in MAIN_TYPES:
+    r = red[t]
+    if r["ratio"] is None:
+        ratio = "no ratio (" + ("route change unknown" if r["route_change"] is None else "route change within noise") + ")"
+    else:
+        ratio = f"{r['ratio']:.2f} +/- {r['ratio_noise']:.2f}"
+    print(f"  Red Sea, {TYPE_LABEL[t]}: {ALTS} ships gained per {ROUTE0} ship lost = {ratio}")
+h = hz.loc["total"]
+print(f"  Hormuz, all ships: {num(h['change'], '+.1f')} ships/day ({verdict(h['change'], h['z'])}, "
+      f"{h['method']} method), against {num(h['before'])}/day before; the plain mean over weeks "
+      f"{SETTLED[0]}-{SETTLED[-1]} was {num(h['settled_level'])}/day")
+print(f"\nEarly flag ({ENGINE}, test {TEST_START} to {LAST_WEEK}):")
+print(f"  forecast error: the model {ALL['model_vs_naive']} the same-week-last-year baseline "
+      f"(MAE {ALL['model_mae']:.3f} vs {ALL['naive_mae']:.3f}, log scale)")
+print(f"  real drops flagged: {len(caught)} of {len(drops)} chokepoint-episodes"
+      + (f"; the first flag came {lags.min()} to {lags.max()} weeks after the listed start" if len(caught) else ""))
+missed = drops[drops["first_flag"].isna()]
+if len(missed):
+    print("  not flagged: " + ", ".join(f"{r['episode']} at {r['chokepoint']}" for _, r in missed.iterrows()))
+print(f"  false-flag rate: {FF_RATE:.2%} ({FF_K} of {FF_N:,} chokepoint-weeks outside every window); "
+      f"{len(OUT)} out-of-window flags are listed in section 8")
+if len(OUT):
+    top = OUT["chokepoint"].value_counts()
+    print(f"  {top.index[0]} alone has {top.iloc[0]} of the {len(OUT)} out-of-window flags; "
+          f"{(top > 0).sum()} of {test_pred['chokepoint'].nunique()} chokepoints have at least one")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **What it doesn't say**
+# MAGIC - **Recent weeks can still change.** IMF PortWatch revises its newest days when it re-publishes,
+# MAGIC   so the last weeks, and the live episodes (`bab_2026`, `suez_return`), can move on a later fetch.
+# MAGIC   The pinned dataset revision makes this run repeatable, not final.
+# MAGIC - **One model and one band for very different chokepoints.** The band is a single relative width,
+# MAGIC   set on all 28 chokepoints together, so a chokepoint with naturally jumpy weekly counts can be
+# MAGIC   flagged more often than a steady one. The out-of-window list shows where the flags fall.
+# MAGIC - **The baseline is a low bar.** It was fixed in advance as the same week a year earlier. The model
+# MAGIC   also sees last week's count, which the baseline does not, so a win over it shows the model is
+# MAGIC   usable, not that it is good. A last-week baseline was not part of the plan and is not tested here.
+# MAGIC - **"Early" means within the episode, not ahead of it.** The forecast uses last week's count, so a
+# MAGIC   flag can come no sooner than the first week whose traffic actually fell; a flag before the listed
+# MAGIC   start means traffic fell before that date.
+# MAGIC - **The episode list is hand-made.** A flag outside every window is counted as false, but some may
+# MAGIC   be real events that `EPISODES` does not list; that is why each one is printed.
+# MAGIC - **Port-level warnings are a separate model.** The repo's weekly port disruption warning
+# MAGIC   (LightGBM over about 690 ports) is described in
+# MAGIC   [`src/ml/disruption_warning/README.md`](https://github.com/Zanderl1987/ShippingDataPipeline/blob/main/src/ml/disruption_warning/README.md).

@@ -105,6 +105,11 @@ pipeline's data: [GitHub Pages](https://zanderl1987.github.io/ShippingDataPipeli
 - **Write-up:** [`src/ml/disruption_warning/README.md`](src/ml/disruption_warning/README.md)
   (method, results, limits, and why it doesn't push alerts).
 
+**Notebooks:** [`notebooks/shipping_eda.ipynb`](notebooks/shipping_eda.ipynb) (DuckDB tour of
+the datasets) and [`notebooks/databricks/shipping_lakehouse.py`](notebooks/databricks/shipping_lakehouse.py)
+(Databricks: Delta tables, the route-shift measurement rebuilt in Spark SQL and matched to
+`route_shift`, a chokepoint early-flag model with MLflow, and a streaming ingest replay).
+
 ## Data Sources (19 collectors)
 
 ### AIS Tracking (No Auth)
