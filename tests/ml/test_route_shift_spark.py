@@ -165,6 +165,33 @@ def test_transfers_sql_matches_reference(
         assert n == len(want)
 
 
+def test_prefixes_keep_two_live_results_apart(spark: Any) -> None:
+    views = ("daily_latest", "weekly_wide", "episodes", "bounds", "grid", "baseline", "change",
+             "placebo_starts", "noise", "method", "paths", "path_weeks", "episode_stats",
+             "episode_noise", "transfer_sides", "transfer_input", "transfer_pairs")
+    for v in views:
+        spark.catalog.dropTempView(f"rs_{v}")  # so a leftover default name fails
+    stamp = datetime(2026, 1, 1)
+    runs = {"one_": (2, Episode("first", "first", FIRST + timedelta(weeks=70), ("A",), ("B",))),
+            "two_": (3, Episode("second", "second", FIRST + timedelta(weeks=90), ("B",), ("A",)))}
+    for p, (years, ep) in runs.items():
+        daily = (_daily({"A": lambda d: 20.0, "B": lambda d: 10.0}, days=years * 365)
+                 .with_columns(pl.lit(stamp).alias("ingested_at")))
+        _register(spark, daily, f"{p}daily")
+        rss.weekly_transits_sql(spark, f"{p}daily", prefix=p).createOrReplaceTempView(f"{p}weekly")
+        rss.measure_sql(spark, f"{p}weekly", [ep], prefix=p).createOrReplaceTempView(f"{p}measured")
+        rss.transfers_sql(spark, f"{p}measured", [ep], prefix=p)
+
+    assert not [v for v in views if spark.catalog.dropTempView(f"rs_{v}")]
+    for p, (years, ep) in runs.items():
+        for v in views:
+            spark.table(f"{p}{v}")  # raises if the view is missing
+        assert spark.sql(f"SELECT n_weeks FROM {p}bounds").first()[0] == years * 365 // 7
+        for view in ("episodes", "transfer_sides"):
+            names = spark.sql(f"SELECT DISTINCT episode FROM {p}{view}").collect()
+            assert [r[0] for r in names] == [ep.name]
+
+
 def test_assert_frames_match_rejects_a_number_against_nan(spark: Any) -> None:
     want = pl.DataFrame({"k": ["a", "b"], "v": [1.0, math.nan], "n": [1, None]})
     same = spark.createDataFrame([("a", 1.0, 1), ("b", None, None)], "k STRING, v DOUBLE, n BIGINT")
@@ -174,3 +201,18 @@ def test_assert_frames_match_rejects_a_number_against_nan(spark: Any) -> None:
         df = spark.createDataFrame(bad, "k STRING, v DOUBLE, n BIGINT")
         with pytest.raises(AssertionError):
             rss.assert_frames_match(df, want, ["k"])
+
+
+def test_assert_frames_match_reads_a_float_flag_as_a_bool(spark: Any) -> None:
+    # polars 1.x stores the reference's numpy bools (``settled``) as Float64 1.0 / 0.0.
+    want = pl.DataFrame({"k": ["a", "b"], "s": [1.0, 0.0]})
+    same = spark.createDataFrame([("a", True), ("b", False)], "k STRING, s BOOLEAN")
+    assert rss.assert_frames_match(same, want, ["k"]) == (2, 0.0)
+    for bad, ref in (([("a", False), ("b", False)], [1.0, 0.0]),
+                     ([("a", True), ("b", True)], [1.0, 0.5])):
+        df = spark.createDataFrame(bad, "k STRING, s BOOLEAN")
+        with pytest.raises(AssertionError):
+            rss.assert_frames_match(df, pl.DataFrame({"k": ["a", "b"], "s": ref}), ["k"])
+    ints = spark.createDataFrame([("a", 1), ("b", 0)], "k STRING, s BIGINT")
+    with pytest.raises(AssertionError):
+        rss.assert_frames_match(ints, want, ["k"])
