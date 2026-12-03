@@ -43,7 +43,7 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install -q "plotly>=5.22" "polars>=1.0" "mlflow-skinny[databricks]>=2.16"
+# MAGIC %pip install -q "plotly>=5.22" "polars>=1.0" "mlflow-skinny[databricks]>=2.16" "huggingface_hub>=0.24" "scikit-learn>=1.9"
 
 # COMMAND ----------
 
@@ -98,6 +98,7 @@ else:
     from pyspark.sql import SparkSession
     spark = (SparkSession.builder.master("local[4]").appName("shipping_lakehouse")
              .config("spark.sql.session.timeZone", "UTC")
+             .config("spark.sql.ansi.enabled", "true")  # as on Serverless, so ANSI errors show up locally too
              .config("spark.sql.execution.arrow.pyspark.enabled", "true")
              .config("spark.sql.shuffle.partitions", "8")
              # The route_shift view chain makes a large plan; its full text for the SQL UI
@@ -468,8 +469,8 @@ for cp in SHOWN:
     fig.add_trace(go.Scatter(x=d["week_start"], y=d["transits"], mode="lines", name=cp, line=dict(width=1.6)))
 fig.update_layout(title="Ships per day through four chokepoints, weekly mean",
                   yaxis_title="ships per day (all types)")
-show(fig, subtitle="From gold_weekly_transits. Suez and Bab el-Mandeb fall from December 2023 as the Cape "
-                   "of Good Hope rises.")
+show(fig, subtitle="From gold_weekly_transits. Sections 5 and 6 measure the changes; this chart only shows "
+                   "the weekly series.")
 
 # COMMAND ----------
 
@@ -531,7 +532,16 @@ else:
         spark.read.parquet(SINK).createOrReplaceTempView("bronze_transits_stream")
         return spark.table("bronze_transits_stream").count()
 
-    def trigger() -> tuple[int, int]:
+    def reported_rows(query) -> int | None:
+        """Input rows the query's progress reports give, or None when a client reports them differently."""
+        try:
+            return sum(int(p["numInputRows"] if isinstance(p, dict) else p.numInputRows)
+                       for p in query.recentProgress)
+        except Exception as e:
+            print(f"rows reported by the query unreadable here ({type(e).__name__}: {str(e)[:120]})")
+            return None
+
+    def trigger() -> tuple[int | None, int]:
         """Run the stream once over every unseen file; return (rows reported by the query, rows added)."""
         before = stream_rows()
         w = (spark.readStream.schema(STREAM_SCHEMA).parquet(STREAM_SRC)
@@ -539,8 +549,7 @@ else:
              .writeStream.option("checkpointLocation", CHECKPOINT).trigger(availableNow=True))
         query = w.toTable(N("bronze_transits_stream")) if WRITE_DELTA else w.format("parquet").start(SINK)
         query.awaitTermination()
-        reported = sum(int(p["numInputRows"]) for p in query.recentProgress)
-        return reported, stream_rows() - before
+        return reported_rows(query), stream_rows() - before
 
     ARROW = {DateType: pa.date32(), IntegerType: pa.int32(), LongType: pa.int64(),
              DoubleType: pa.float64(), StringType: pa.string(), TimestampType: pa.timestamp("us", tz="UTC")}
@@ -563,7 +572,7 @@ else:
     print(f"landing folder: {STREAM_SRC}")
     print(f"{'trigger':<18}{'file rows':>12}{'reported':>12}{'added':>12}")
     for name, n_file, reported, added in TRIGGERS:
-        print(f"{name:<18}{n_file:>12,}{reported:>12,}{added:>12,}")
+        print(f"{name:<18}{n_file:>12,}{'n/a' if reported is None else format(reported, ','):>12}{added:>12,}")
 
     k = sql("""
         SELECT (SELECT COUNT(*) FROM {bronze_transits_stream}) AS n_stream,
@@ -669,7 +678,9 @@ for step, got, want, keys in [
 # MAGIC ## 6. The Red Sea: how many ships lost at Suez went round the Cape?
 # MAGIC The tiles give the transfer ratio for the Red Sea episode by ship type: Cape of Good Hope ships
 # MAGIC gained per Suez ship lost, with its noise level (from the placebo noise of both chokepoints). The
-# MAGIC range is the ratio plus or minus two noise levels. Every number comes from the matched tables above.
+# MAGIC range is the ratio plus or minus `SIGNIFICANT` (2) noise levels, and a ratio closer to zero than
+# MAGIC that is marked "not significant", the same rule as for every change. The closing section uses the
+# MAGIC same rule. Every number comes from the matched tables above.
 
 # COMMAND ----------
 
@@ -681,26 +692,43 @@ ALTS = ", ".join(RED.alternatives)
 red = {r["ship_type"]: r for r in sql("SELECT * FROM {gold_transfers} WHERE episode = 'red_sea'").collect()}
 
 
+def no_ratio(r) -> str | None:
+    """Why a transfer row has no ratio, or None when it has one."""
+    if not pd.isna(r["ratio"]):
+        return None
+    if pd.isna(r["route_change"]):
+        return f"{ROUTE0} change unknown, so no ratio"
+    return f"{ROUTE0} change {r['route_change']:+.1f}/day is within noise, so no ratio"
+
+
+def ratio_range(r) -> str:
+    """Noise and the ratio +/- SIGNIFICANT noise levels; 'not significant' when |ratio| is less than that."""
+    if pd.isna(r["ratio_noise"]):
+        return "no noise level"
+    reach = SIGNIFICANT * r["ratio_noise"]
+    flag = "; not significant" if abs(r["ratio"]) < reach else ""
+    return f"noise {r['ratio_noise']:.2f}, range {r['ratio'] - reach:.2f} to {r['ratio'] + reach:.2f}{flag}"
+
+
+def ratio_text(r) -> str:
+    """One transfer row as text: '0.95 (noise 0.20, range 0.55 to 1.35)', or why there is no ratio."""
+    return no_ratio(r) or f"{r['ratio']:.2f} ({ratio_range(r)})"
+
+
 def ratio_tile(r) -> tuple[str, str]:
     """Tile value and note for one transfer row."""
-    if r["ratio"] is None:
-        if r["route_change"] is None:
-            return "n/a", f"{ROUTE0} change unknown, so no ratio"
-        return "n/a", f"{ROUTE0} change {r['route_change']:+.1f}/day is within noise, so no ratio"
-    lo, hi = r["ratio"] - SIGNIFICANT * r["ratio_noise"], r["ratio"] + SIGNIFICANT * r["ratio_noise"]
-    flag = "; not significant" if abs(r["ratio"]) < SIGNIFICANT * r["ratio_noise"] else ""
+    if no_ratio(r):
+        return "n/a", no_ratio(r)
     return (f"{r['ratio']:.2f}",
-            f"noise {r['ratio_noise']:.2f} (range {lo:.2f} to {hi:.2f}){flag}<br>"
-            f"{ROUTE0} {r['route_change']:+.1f}/day, {ALTS} {r['alt_change']:+.1f}/day")
+            f"{ratio_range(r)}<br>{ROUTE0} {r['route_change']:+.1f}/day, {ALTS} {r['alt_change']:+.1f}/day")
 
 
 tiles([(f"{TYPE_LABEL[t]}: {ALTS} gain per {ROUTE0} ship lost", *ratio_tile(red[t])) for t in MAIN_TYPES])
 print(f"Red Sea episode from {RED.start}: {ALTS} ships gained per {ROUTE0} ship lost")
 for t in MAIN_TYPES:
     r = red[t]
-    ratio = "n/a" if r["ratio"] is None else f"{r['ratio']:.2f} +/- {r['ratio_noise']:.2f}"
-    print(f"  {t:<10} ratio {ratio:<14} | {ROUTE0} {num(r['route_change'], '+7.1f')}/day | "
-          f"{ALTS} {num(r['alt_change'], '+7.1f')}/day")
+    print(f"  {t:<10} {ROUTE0} {num(r['route_change'], '+7.1f')}/day | {ALTS} {num(r['alt_change'], '+7.1f')}/day | "
+          f"ratio {ratio_text(r)}")
 
 lo_w = RED.start - timedelta(weeks=GAP_WEEKS + PRE_WEEKS + 16)
 hi_w = RED.start + timedelta(weeks=AFTER_WEEKS + 16)
@@ -744,10 +772,10 @@ show(fig, subtitle=f"From gold_weekly_transits. Measured change, all ships: {ROU
 # MAGIC the weeks after the start at which the smoothed change first reached half and 90% of its final
 # MAGIC size; they are only given for real changes.
 # MAGIC
-# MAGIC `bab_2026` and `suez_return` are still running and have seen fewer weeks than the others. Once an
-# MAGIC episode is past the first settled week, the module averages only the settled weeks and needs at
-# MAGIC least half of them known, so for a while a live episode has no change at all. The lines below the
-# MAGIC table say where each one stands.
+# MAGIC `bab_2026` and `suez_return` are still running and have seen fewer weeks than the others. Until a
+# MAGIC row has seen the first settled week, the module averages its newest weeks; once it has, it averages
+# MAGIC only the settled weeks and needs at least half of them known, so for a while a live episode has no
+# MAGIC change at all. The lines below the table say where each one stands, row by row.
 
 # COMMAND ----------
 
@@ -775,14 +803,28 @@ cols = ["episode", "chokepoint", "role", "ship_type", "weeks_seen", "before", "c
 table(chg[cols].round({"before": 1, "change": 1, "noise": 1, "z": 1})
       .astype({"half_weeks": "Int64", "most_weeks": "Int64"}), n=len(chg))
 print(f"{len(chg)} rows: " + ", ".join(f"{n} {v}" for v, n in chg["verdict"].value_counts().items()))
-NEED = max(1, len(SETTLED) // 2)  # known settled weeks the module needs for a change
+
+
+def weeks_used(seen: int, settled: bool) -> str:
+    """The weeks measure() averages for a row, and how many of them must be known (its rule, restated)."""
+    if settled:
+        reached = min(seen, SETTLED[-1] + 1) - SETTLED[0]
+        return (f"settled weeks {SETTLED[0]}-{SETTLED[-1]}, {reached} of {len(SETTLED)} reached, "
+                f"{max(1, len(SETTLED) // 2)} must be known")
+    if seen == 0:
+        return "no weeks seen yet, so no change"
+    n = min(seen, LATEST_WEEKS)
+    return f"not yet settled: the newest {n} weeks ({seen - n}-{seen - 1}), {max(1, n // 2)} must be known"
+
+
 for name in ("bab_2026", "suez_return"):
     d = chg[chg["episode"] == name]
-    seen = int(d["weeks_seen"].max())
-    known = max(0, min(seen, SETTLED[-1] + 1) - SETTLED[0])
-    print(f"{name}: live, weeks 0-{seen - 1} seen (of {AFTER_WEEKS + 1}) | settled weeks {SETTLED[0]}-{SETTLED[-1]} "
-          f"known: {known} of {len(SETTLED)}, {NEED} needed | change known for {int(d['change'].notna().sum())} "
-          f"of {len(d)} rows | real: {int((d['verdict'] == 'real').sum())}")
+    groups = d.groupby(["weeks_seen", "settled"]).size()
+    print(f"{name}: live | change known for {int(d['change'].notna().sum())} of {len(d)} rows | "
+          f"real: {int((d['verdict'] == 'real').sum())}")
+    for (seen, settled), n in groups.items():
+        print(f"  {n} rows: weeks 0-{int(seen) - 1} seen (of {AFTER_WEEKS + 1}) | change from "
+              f"{weeks_used(int(seen), bool(settled))}")
 
 # COMMAND ----------
 
@@ -841,6 +883,9 @@ print("method chosen by the placebos at Hormuz: " + ", ".join(
 # MAGIC To judge a change against normal swings, the table also gives each group's lowest and highest week
 # MAGIC before the closure and the spread (standard deviation) of its week-to-week % change then. A group
 # MAGIC "held up" if its mean calls per week during the closure stayed within or above that before range.
+# MAGIC The design did not fix this rule; it was added at review, after a first run of this section had
+# MAGIC been seen. A group with no weeks in a period gets no mean for it and is listed as "no data to
+# MAGIC judge", not counted as held up.
 # MAGIC
 # MAGIC The inside / outside rules are copied from `notebooks/shipping_eda.ipynb`, section 5d, "Check 2:
 # MAGIC ports inside vs. outside the strait" (code cell id `17d41612`): Qatar, Kuwait, Bahrain and Iraq
@@ -890,11 +935,11 @@ PERIODS = {"before": f"week_start < DATE'{HZ.start}'",
            "closure": f"week_start >= DATE'{HZ.start}' AND week_start < DATE'{HZ.end}'",
            "after_end": f"week_start >= DATE'{HZ.end}'"}
 periods = spark.sql(f"""
-    SELECT area, {', '.join(f"SUM(IF({w}, portcalls, 0)) / COUNT(DISTINCT IF({w}, week_start, NULL)) AS {p}"
+    SELECT area, {', '.join(f"try_divide(SUM(IF({w}, portcalls, 0)), COUNT(DISTINCT IF({w}, week_start, NULL))) AS {p}"
                             for p, w in PERIODS.items())}
     FROM gulf_port_weeks WHERE area IS NOT NULL
     GROUP BY area
-""").toPandas().set_index("area").loc[AREAS]
+""").toPandas().set_index("area").reindex(AREAS)
 periods["closure_vs_before_pct"] = 100 * (periods["closure"] / periods["before"] - 1)
 periods["after_vs_before_pct"] = 100 * (periods["after_end"] / periods["before"] - 1)
 wk = weekly_area.assign(week_start=pd.to_datetime(weekly_area["week_start"])).sort_values("week_start")
@@ -902,7 +947,8 @@ bw = wk[wk["week_start"] < pd.Timestamp(HZ.start)].groupby("area")["calls"]
 periods = periods.join(bw.agg(before_min="min", before_max="max"))
 periods["before_weekly_change_sd_pct"] = bw.apply(lambda s: 100 * s.pct_change().std())
 periods["closure_vs_before_range"] = [
-    "below" if r["closure"] < r["before_min"] else "above" if r["closure"] > r["before_max"] else "within"
+    "n/a" if r[["closure", "before_min", "before_max"]].isna().any()
+    else "below" if r["closure"] < r["before_min"] else "above" if r["closure"] > r["before_max"] else "within"
     for _, r in periods.iterrows()]
 print(f"\nport calls per week | before: 2025-10-01 to {HZ.start - timedelta(days=1)} | closure: {HZ.start} to "
       f"{HZ.end - timedelta(days=1)} (episode start to end in EPISODES) | after_end: {HZ.end} to the week of "
@@ -912,9 +958,10 @@ for side in ("inside", "outside"):
     p = periods.loc[[a for a in AREAS if a.startswith(side)]]
     below = [f"{a.split(': ', 1)[1]} ({r['closure_vs_before_pct']:+.0f}%)" for a, r in p.iterrows()
              if r["closure_vs_before_range"] == "below"]
-    held = len(p) - len(below)
+    held = int(p["closure_vs_before_range"].isin(["within", "above"]).sum())
+    unknown = [a.split(": ", 1)[1] for a, r in p.iterrows() if r["closure_vs_before_range"] == "n/a"]
     print(f"{side} groups: {held} of {len(p)} held up (closure mean within or above the before range); "
-          f"below it: {', '.join(below) or 'none'}")
+          f"below it: {', '.join(below) or 'none'}" + (f"; no data to judge: {', '.join(unknown)}" if unknown else ""))
 
 fig = go.Figure()
 for k, area in enumerate(AREAS):
@@ -930,8 +977,9 @@ fig.update_layout(title="Gulf port calls per week, inside vs outside the Strait 
 inside = periods.loc[[a for a in AREAS if a.startswith("inside")], "closure_vs_before_pct"]
 outside = periods.loc[[a for a in AREAS if a.startswith("outside")], "closure_vs_before_pct"]
 show(fig, height=520, subtitle=(
-    f"From bronze_port_weekly. During the closure, inside groups changed by {inside.min():+.0f}% to "
-    f"{inside.max():+.0f}% against before; outside groups by {outside.min():+.0f}% to {outside.max():+.0f}%."))
+    f"From bronze_port_weekly. During the closure, inside groups changed by {num(inside.min(), '+.0f')}% to "
+    f"{num(inside.max(), '+.0f')}% against before; outside groups by {num(outside.min(), '+.0f')}% to "
+    f"{num(outside.max(), '+.0f')}%."))
 
 # COMMAND ----------
 
@@ -942,7 +990,8 @@ show(fig, height=520, subtitle=(
 # MAGIC count falls well below the forecast. Did the flags fire in the episodes, and how late? How often
 # MAGIC do they fire when nothing listed in `EPISODES` was going on?
 # MAGIC
-# MAGIC The rules were fixed in the design before any result was seen, and nothing here is tuned to them:
+# MAGIC These rules were fixed in the design (the spec and plan) before any result was seen, except the two
+# MAGIC under "Added after the plan", which say when they were set:
 # MAGIC - **Target**: `log1p` of the week's mean daily transits for all ships (`ship_type = 'total'`), from
 # MAGIC   `gold_weekly_transits`. One model for all 28 chokepoints.
 # MAGIC - **Features**: the same value 1, 2, 3, 4 and 52 weeks earlier, the week of the year, and the
@@ -958,11 +1007,14 @@ show(fig, height=520, subtitle=(
 # MAGIC   error is below the band. Only drops are flagged.
 # MAGIC - **Baseline**: seasonal naive, the same week a year earlier (lag 52). Model and baseline are
 # MAGIC   compared on the same test weeks (those with a known lag 52), by MAE and RMSE on the log scale.
-# MAGIC   The wording follows MAE: "beats" when the model's is at least 5% lower, "loses to" when at least
-# MAGIC   5% higher, "is about the same as" in between.
-# MAGIC - **Added after the plan: a harder bar.** The model also sees last week's value, which the planned
-# MAGIC   baseline does not. So a second baseline, last week's value carried forward (lag 1, persistence),
-# MAGIC   is reported after the planned one, on the same weeks and with the same wording rule.
+# MAGIC - **Added after the plan.** The design fixed neither of these:
+# MAGIC   - *The wording rule*, set by the builder before the first run: the comparison follows MAE,
+# MAGIC     "beats" when the model's is at least 5% lower, "loses to" when at least 5% higher, "is about
+# MAGIC     the same as" in between.
+# MAGIC   - *A harder bar*, added at review after the first results had been seen: the model also sees last
+# MAGIC     week's value, which the planned baseline does not. So a second baseline, last week's value
+# MAGIC     carried forward (lag 1, persistence), is reported after the planned one, on the same weeks and
+# MAGIC     with the same wording rule.
 # MAGIC - **Event windows**: each test episode's `affected()` range at each of its chokepoints (printed
 # MAGIC   below). Test episodes: panama_drought, red_sea, hormuz, bab_2026, suez_return.
 # MAGIC - **False-flag rate** = flagged chokepoint-weeks outside every window / all chokepoint-weeks
@@ -1307,17 +1359,19 @@ FLAG_FIG = fig
 # MAGIC The run records the splits, features, engine and band quantile as parameters; the errors (model and
 # MAGIC baseline, overall and per group), the band, the false-flag rate and the flag counts as metrics; and
 # MAGIC the chart and tables as files. On Databricks it goes to the experiment
-# MAGIC `/Users/<you>/shipping_chokepoint_flags`, and the refitted model is registered in Unity Catalog as
-# MAGIC `chokepoint_forecaster` in this notebook's schema. Locally the run goes to a scratch file store and
-# MAGIC nothing is registered. Each step that can fail on a given runtime (logging a Spark model, the
-# MAGIC registry) prints what happened and lets the notebook carry on. If the Spark model cannot be logged
-# MAGIC on Databricks, a scikit-learn model refitted on the same weeks is logged and registered in its
-# MAGIC place, and the notebook says that the registered engine is not the one that produced the scores.
+# MAGIC `/Users/<you>/shipping_chokepoint_flags`, and with Delta writes on the refitted model is registered
+# MAGIC in Unity Catalog as `chokepoint_forecaster` in this notebook's schema. Locally the run goes to a
+# MAGIC scratch file store and nothing is registered. Each step that can fail on a given runtime (logging a
+# MAGIC Spark model, the registry) prints what happened and lets the notebook carry on. If the Spark model
+# MAGIC cannot be logged
+# MAGIC on Databricks with Delta writes on (the only case that registers), a scikit-learn model refitted
+# MAGIC on the same weeks is logged in its place for registration, and the notebook says that its engine
+# MAGIC is not the one that produced the scores.
 
 # COMMAND ----------
 
 MODEL_INFO, MODEL_ENGINE, RUN_ID, REGISTERED = None, None, None, None
-REGISTER_FALLBACK = ON_DATABRICKS  # only Databricks registers, so only there is a stand-in model worth fitting
+REGISTER_FALLBACK = ON_DATABRICKS and WRITE_DELTA  # only then is a model registered, so a stand-in is worth fitting
 
 
 def slug(s: str) -> str:
@@ -1391,9 +1445,9 @@ if mlflow is not None:
                     MODEL_INFO = mlflow.sklearn.log_model(sk_model, "model_sklearn", signature=sig)
                     MODEL_ENGINE = f"{SK_ENGINE} (refitted for registration)"
                     print(f"NOTE: the Spark ML model could not be logged, so a {SK_ENGINE} refitted on the same "
-                          f"weeks (before {TEST_START}) is logged for registration instead: {MODEL_INFO.model_uri}. "
-                          f"The registered engine differs from the engine that produced every score and metric "
-                          f"above ({ENGINE}).")
+                          f"weeks (before {TEST_START}) is logged in its place: {MODEL_INFO.model_uri}. "
+                          f"Its engine differs from the engine that produced every score and metric above "
+                          f"({ENGINE}); the registration step below says whether it was registered.")
                 except Exception as e:
                     print(f"scikit-learn model for registration not logged ({type(e).__name__}: {str(e)[:200]})")
             mlflow.log_param("logged_model_engine", MODEL_ENGINE or "none")
@@ -1428,12 +1482,7 @@ else:
 
 print(f"Rerouting (Spark SQL, matched to route_shift within {MATCH_TOL:g}):")
 for t in MAIN_TYPES:
-    r = red[t]
-    if r["ratio"] is None:
-        ratio = "no ratio (" + ("route change unknown" if r["route_change"] is None else "route change within noise") + ")"
-    else:
-        ratio = f"{r['ratio']:.2f} +/- {r['ratio_noise']:.2f}"
-    print(f"  Red Sea, {TYPE_LABEL[t]}: {ALTS} ships gained per {ROUTE0} ship lost = {ratio}")
+    print(f"  Red Sea, {TYPE_LABEL[t]}: {ALTS} ships gained per {ROUTE0} ship lost = {ratio_text(red[t])}")
 h = hz.loc["total"]
 print(f"  Hormuz, all ships: {num(h['change'], '+.1f')} ships/day ({verdict(h['change'], h['z'])}, "
       f"{h['method']} method), against {num(h['before'])}/day before; the plain mean over weeks "
@@ -1471,6 +1520,10 @@ if len(OUT):
 # MAGIC - **Recent weeks can still change.** IMF PortWatch revises its newest days when it re-publishes,
 # MAGIC   so the last weeks, and the live episodes (`bab_2026`, `suez_return`), can move on a later fetch.
 # MAGIC   The pinned dataset revision makes this run repeatable, not final.
+# MAGIC - **The backtest is not a live replay.** The flag scores use today's PortWatch counts, after every
+# MAGIC   revision, and treat each week's count as known the moment the week ends. A live flag would wait
+# MAGIC   for PortWatch to publish the week and would see the first, unrevised counts, so it would come
+# MAGIC   later than the backtest says and could differ.
 # MAGIC - **One model and one band for very different chokepoints.** The band is a single relative width,
 # MAGIC   set on all 28 chokepoints together, so a chokepoint with naturally jumpy weekly counts can be
 # MAGIC   flagged more often than a steady one. The out-of-window list shows where the flags fall.
