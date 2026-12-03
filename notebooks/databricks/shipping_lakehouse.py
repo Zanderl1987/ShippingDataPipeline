@@ -654,12 +654,13 @@ shifts_ref = measure(weekly_ref)
 moves_ref = transfers(shifts_ref)
 print(f"reference: route_shift.episodes on {daily_ref.height:,} silver rows in {time.time() - t0:.1f}s")
 
+MATCH_TOL = 1e-9
 for step, got, want, keys in [
     ("weekly transits", spark.table(N("gold_weekly_transits")), weekly_ref, ["week_start", "chokepoint", "ship_type"]),
     ("measure", shifts, shifts_ref, ["episode", "chokepoint", "ship_type"]),
     ("transfers", moves, moves_ref, ["episode", "ship_type"]),
 ]:
-    rows, diff = assert_frames_match(got, want, keys, tol=1e-9)
+    rows, diff = assert_frames_match(got, want, keys, tol=MATCH_TOL)
     print(f"{step:<16} Spark matches route_shift: {rows:,} rows, max abs diff {diff:.1e}")
 
 # COMMAND ----------
@@ -959,6 +960,9 @@ show(fig, height=520, subtitle=(
 # MAGIC   compared on the same test weeks (those with a known lag 52), by MAE and RMSE on the log scale.
 # MAGIC   The wording follows MAE: "beats" when the model's is at least 5% lower, "loses to" when at least
 # MAGIC   5% higher, "is about the same as" in between.
+# MAGIC - **Added after the plan: a harder bar.** The model also sees last week's value, which the planned
+# MAGIC   baseline does not. So a second baseline, last week's value carried forward (lag 1, persistence),
+# MAGIC   is reported after the planned one, on the same weeks and with the same wording rule.
 # MAGIC - **Event windows**: each test episode's `affected()` range at each of its chokepoints (printed
 # MAGIC   below). Test episodes: panama_drought, red_sea, hormuz, bab_2026, suez_return.
 # MAGIC - **False-flag rate** = flagged chokepoint-weeks outside every window / all chokepoint-weeks
@@ -990,7 +994,7 @@ feats = land(sql(f"""
         FROM {{gold_weekly_transits}}
         WHERE ship_type = '{FLAG_TYPE}'
     )
-    SELECT t.chokepoint, t.week_start, t.y AS target, weekofyear(t.week_start) AS week_of_year,
+    SELECT t.chokepoint, t.week_start, t.week_idx, t.y AS target, weekofyear(t.week_start) AS week_of_year,
            {lag_cols}
     FROM wk AS t
     {lag_joins}
@@ -1002,7 +1006,7 @@ feats = land(sql(f"""
 
 q = sql(f"""
     SELECT COUNT(*) AS n_rows, COUNT(DISTINCT chokepoint, week_start) AS n_keys,
-           COUNT(DISTINCT chokepoint) AS n_chokepoints,
+           COUNT(DISTINCT chokepoint, week_idx) AS n_idx_keys, COUNT(DISTINCT chokepoint) AS n_chokepoints,
            (SELECT COUNT(*) FROM {{gold_weekly_transits}} WHERE ship_type = '{FLAG_TYPE}') AS n_gold,
            SUM(IF(week_start < DATE'{FIT_END}', 1, 0)) AS n_fit,
            SUM(IF(week_start BETWEEN DATE'{FIT_END}' AND DATE'{BAND_END}', 1, 0)) AS n_band,
@@ -1013,9 +1017,11 @@ q = sql(f"""
     FROM {{gold_flag_features}}
 """).first()
 assert q["n_keys"] == q["n_rows"], "duplicate (chokepoint, week_start) in gold_flag_features"
+assert q["n_idx_keys"] == q["n_rows"], "duplicate (chokepoint, week_idx) in gold_flag_features: two weeks share an index, so the lags would be wrong"
 assert q["n_chokepoints"] == 28, f"expected 28 chokepoints, got {q['n_chokepoints']}"
 assert not {"year", "month"} & set(feats.columns)
 LAST_WEEK = q["last_week"]
+print("gates passed: (chokepoint, week_start) and (chokepoint, week_idx) are each unique, 28 chokepoints")
 print(f"gold_flag_features: {q['n_rows']:,} chokepoint-weeks ({q['first_week']} to {LAST_WEEK}); "
       f"{q['n_gold'] - q['n_rows']:,} of {q['n_gold']:,} gold weeks dropped for having no value the week before")
 print("older lags filled with lag 1: " + ", ".join(f"lag {k}: {q[f'filled_{k}']:,}" for k in FILLED))
@@ -1030,18 +1036,19 @@ for name in TEST_EPISODES:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### Fit, then the test weeks against the seasonal-naive baseline
+# MAGIC ### Fit, then the test weeks against the two baselines
 # MAGIC A Spark ML pipeline: `StringIndexer` and `OneHotEncoder` for the chokepoint, `VectorAssembler`,
 # MAGIC then `GBTRegressor` (gradient-boosted trees, default settings, seed 42). Some Serverless versions
-# MAGIC cannot run Spark ML; there the notebook prints why and fits scikit-learn's
-# MAGIC `HistGradientBoostingRegressor` on the same features instead. The engine used is printed.
+# MAGIC cannot run Spark ML; if either fit fails there, the notebook prints why and fits both splits with
+# MAGIC scikit-learn's `HistGradientBoostingRegressor` on the same features instead, so the band and the
+# MAGIC test weeks always come from one engine. The engine used is printed.
 # MAGIC
 # MAGIC The error table has one row per chokepoint that a test episode touches, one for all the other
 # MAGIC chokepoints together, and one overall. A log error of 0.10 is roughly a 10% miss.
 
 # COMMAND ----------
 
-KEEP = ["chokepoint", "week_start", "target", NAIVE, NAIVE_MISSING]
+KEEP = ["chokepoint", "week_start", "target", "lag_1", NAIVE, NAIVE_MISSING]
 SPLITS = {"fit": feats.filter(F.col("week_start") < F.lit(FIT_END)),
           "band": feats.filter(F.col("week_start").between(F.lit(FIT_END), F.lit(BAND_END))),
           "refit": feats.filter(F.col("week_start") < F.lit(TEST_START)),
@@ -1086,15 +1093,22 @@ def fit_sklearn(train: SparkDF, score: SparkDF):
     return sk, pred[[*KEEP, "forecast"]], hgb.get_params()
 
 
+def fit_both(fit_fn):
+    """Fit for the band year, then refit for the test weeks, with one engine."""
+    _, band, params = fit_fn(SPLITS["fit"], SPLITS["band"])
+    mdl, test, _ = fit_fn(SPLITS["refit"], SPLITS["test"])
+    return mdl, band, test, params
+
+
+SK_ENGINE = "scikit-learn HistGradientBoostingRegressor"
 t0 = time.time()
 try:
-    _, band_pred, MODEL_PARAMS = fit_spark_ml(SPLITS["fit"], SPLITS["band"])
-    ENGINE, fit = "Spark ML GBTRegressor", fit_spark_ml
+    model, band_pred, test_pred, MODEL_PARAMS = fit_both(fit_spark_ml)
+    ENGINE = "Spark ML GBTRegressor"
 except Exception as e:  # Serverless before environment 4 has no pyspark.ml under Spark Connect
-    print(f"Spark ML unavailable here ({type(e).__name__}: {str(e)[:160]}); falling back to scikit-learn")
-    _, band_pred, MODEL_PARAMS = fit_sklearn(SPLITS["fit"], SPLITS["band"])
-    ENGINE, fit = "scikit-learn HistGradientBoostingRegressor (fallback)", fit_sklearn
-model, test_pred, _ = fit(SPLITS["refit"], SPLITS["test"])
+    print(f"Spark ML failed here ({type(e).__name__}: {str(e)[:160]}); fitting both splits with scikit-learn")
+    model, band_pred, test_pred, MODEL_PARAMS = fit_both(fit_sklearn)
+    ENGINE = f"{SK_ENGINE} (fallback)"
 for p in (band_pred, test_pred):
     p["week_start"] = pd.to_datetime(p["week_start"]).dt.date
     p["error"] = p["target"] - p["forecast"]
@@ -1125,22 +1139,31 @@ for g, d in [("all chokepoints", test_pred), *[(g, test_pred[test_pred["group"] 
     both = d[d[NAIVE_MISSING] == 0]
     m_mae, m_rmse = mae_rmse(both["error"])
     n_mae, n_rmse = mae_rmse(both["target"] - both[NAIVE])
+    p_mae, p_rmse = mae_rmse(both["target"] - both["lag_1"])
     rows.append({"group": g, "test_weeks": len(d), "weeks_with_lag_52": len(both),
-                 "model_mae": m_mae, "naive_mae": n_mae, "model_rmse": m_rmse, "naive_rmse": n_rmse,
+                 "model_mae": m_mae, "naive_mae": n_mae, "last_week_mae": p_mae,
+                 "model_rmse": m_rmse, "naive_rmse": n_rmse, "last_week_rmse": p_rmse,
                  "model_mae_all_weeks": mae_rmse(d["error"])[0],
-                 "model_vs_naive": compare(m_mae, n_mae) if len(both) else "no common weeks"})
+                 "model_vs_naive": compare(m_mae, n_mae) if len(both) else "no common weeks",
+                 "model_vs_last_week": compare(m_mae, p_mae) if len(both) else "no common weeks"})
 METRICS = pd.DataFrame(rows)
 table(METRICS.round(3), n=len(METRICS))
 ALL = METRICS.iloc[0]
 BAND_MAE = mae_rmse(band_pred["error"])[0]
-print(f"test {TEST_START} to {LAST_WEEK}, {int(ALL['weeks_with_lag_52']):,} chokepoint-weeks with a known lag 52: "
-      f"the model (MAE {ALL['model_mae']:.3f}, RMSE {ALL['model_rmse']:.3f}) {ALL['model_vs_naive']} the "
-      f"seasonal-naive baseline (MAE {ALL['naive_mae']:.3f}, RMSE {ALL['naive_rmse']:.3f}), log scale")
-print(f"  a typical miss of about {100 * np.expm1(ALL['model_mae']):.0f}% for the model and "
-      f"{100 * np.expm1(ALL['naive_mae']):.0f}% for the baseline; model MAE on all {int(ALL['test_weeks']):,} test "
+print(f"test {TEST_START} to {LAST_WEEK}, {int(ALL['weeks_with_lag_52']):,} chokepoint-weeks with a known lag 52 "
+      f"(log scale):")
+print(f"  planned baseline: the model (MAE {ALL['model_mae']:.3f}, RMSE {ALL['model_rmse']:.3f}) {ALL['model_vs_naive']} "
+      f"the same week last year (MAE {ALL['naive_mae']:.3f}, RMSE {ALL['naive_rmse']:.3f})")
+print(f"  added after the plan, a harder bar: the model {ALL['model_vs_last_week']} last week's value carried forward "
+      f"(MAE {ALL['last_week_mae']:.3f}, RMSE {ALL['last_week_rmse']:.3f})")
+print(f"  a typical miss of about {100 * np.expm1(ALL['model_mae']):.0f}% for the model, "
+      f"{100 * np.expm1(ALL['naive_mae']):.0f}% for same-week-last-year and "
+      f"{100 * np.expm1(ALL['last_week_mae']):.0f}% for last week; model MAE on all {int(ALL['test_weeks']):,} test "
       f"weeks {ALL['model_mae_all_weeks']:.3f}; on the band year {BAND_MAE:.3f}")
-verbs = METRICS.iloc[1:]["model_vs_naive"].value_counts()
-print(f"  by group ({len(METRICS) - 1}): the model " + ", ".join(f"{verb} the baseline in {n}" for verb, n in verbs.items()))
+for col, label in [("model_vs_naive", "same week last year"), ("model_vs_last_week", "last week (added)")]:
+    verbs = METRICS.iloc[1:][col].value_counts()
+    print(f"  by group ({len(METRICS) - 1}), against {label}: the model "
+          + ", ".join(f"{verb} it in {n}" for verb, n in verbs.items()))
 
 # COMMAND ----------
 
@@ -1183,20 +1206,40 @@ FIRST_COLS = ["episode", "chokepoint", "start", "window", "measured", "change", 
               "first_flag", "weeks_after_start"]
 table(FIRST[FIRST_COLS].round({"change": 1}), n=len(FIRST))
 
+def from_start(n: int, bare: bool = False) -> str:
+    """'in the start week' ('the start week' if bare), '1 week after the start', '3 weeks before the start'."""
+    if n == 0:
+        return "the start week" if bare else "in the start week"
+    return f"{abs(n)} week{'' if abs(n) == 1 else 's'} {'before' if n < 0 else 'after'} the start"
+
+
 drops = FIRST[FIRST["measured"] == "real drop"]
 caught = drops[drops["first_flag"].notna()]
 rest = FIRST[FIRST["measured"] != "real drop"]
 lags = caught["weeks_after_start"].astype(int)
+LAG_RANGE = (f"from {from_start(lags.min(), bare=True)} to {from_start(lags.max(), bare=True)}"
+             if lags.min() != lags.max()
+             else from_start(lags.min())) if len(caught) else ""
 print(f"real drops (all ships): {len(caught)} of {len(drops)} chokepoint-episodes flagged"
-      + (f", first flag {lags.min()} to {lags.max()} weeks after the start (median {lags.median():g})"
-         if len(caught) else ""))
+      + (f", first flag {LAG_RANGE}" if len(caught) else ""))
 for _, r in drops.iterrows():
     when = ("never flagged" if pd.isna(r["first_flag"])
-            else f"first flag {r['first_flag']} ({r['weeks_after_start']} week"
-                 f"{'' if abs(r['weeks_after_start']) == 1 else 's'} after the start)")
+            else f"first flag {r['first_flag']} ({from_start(int(r['weeks_after_start']))})")
     print(f"  {r['episode']:<15} {r['chokepoint']:<22} change {r['change']:+.1f}/day | {when}")
-print(f"no measured real drop: {int(rest['first_flag'].notna().sum())} of {len(rest)} chokepoint-episodes flagged "
-      f"anyway ({', '.join(sorted(set(rest['measured'])))})")
+rest_hit = rest[rest["flags_in_window"] > 0]
+print(f"no measured real drop: {len(rest_hit)} of {len(rest)} chokepoint-episodes had in-window flags anyway "
+      f"({int(rest['flags_in_window'].sum())} flags: "
+      + (", ".join(f"{r['episode']} at {r['chokepoint']} {r['flags_in_window']} ({r['measured']})"
+                   for _, r in rest_hit.iterrows()) or "none") + ")")
+
+shared = []
+for _, r in test_pred[test_pred["flagged"]].iterrows():
+    names = [n for n in TEST_EPISODES if r["chokepoint"] in EP[n].chokepoints()
+             and EP[n].affected()[0] <= r["week_start"] <= EP[n].affected()[1]]
+    if len(names) > 1:
+        shared.append(f"{r['chokepoint']} {r['week_start']} ({', '.join(names)})")
+print(f"flagged weeks inside more than one episode window, counted once per episode above: {len(shared)}"
+      + (f": {'; '.join(shared)}" if shared else ""))
 print(f"\nfalse-flag rate: {FF_K} flagged of {FF_N:,} chokepoint-weeks outside every window = {FF_RATE:.2%}")
 
 OUT = test_pred[test_pred["flagged"] & test_pred["outside"]].copy()
@@ -1267,11 +1310,14 @@ FLAG_FIG = fig
 # MAGIC `/Users/<you>/shipping_chokepoint_flags`, and the refitted model is registered in Unity Catalog as
 # MAGIC `chokepoint_forecaster` in this notebook's schema. Locally the run goes to a scratch file store and
 # MAGIC nothing is registered. Each step that can fail on a given runtime (logging a Spark model, the
-# MAGIC registry) prints what happened and lets the notebook carry on.
+# MAGIC registry) prints what happened and lets the notebook carry on. If the Spark model cannot be logged
+# MAGIC on Databricks, a scikit-learn model refitted on the same weeks is logged and registered in its
+# MAGIC place, and the notebook says that the registered engine is not the one that produced the scores.
 
 # COMMAND ----------
 
-MODEL_INFO, RUN_ID, REGISTERED = None, None, None
+MODEL_INFO, MODEL_ENGINE, RUN_ID, REGISTERED = None, None, None, None
+REGISTER_FALLBACK = ON_DATABRICKS  # only Databricks registers, so only there is a stand-in model worth fitting
 
 
 def slug(s: str) -> str:
@@ -1309,7 +1355,7 @@ if mlflow is not None:
                        "band_year_mae_model": BAND_MAE, "real_drops_flagged": len(caught), "real_drops": len(drops)}
             for _, r in METRICS.iterrows():
                 g = "all" if r["group"] == "all chokepoints" else slug(r["group"])
-                for m in ("model_mae", "naive_mae", "model_rmse", "naive_rmse"):
+                for m in ("model_mae", "naive_mae", "last_week_mae", "model_rmse", "naive_rmse", "last_week_rmse"):
                     metrics[f"test_{m}_{g}"] = r[m]
             mlflow.log_metrics({k: float(v) for k, v in metrics.items()})
             mlflow.log_figure(FLAG_FIG, "flags_suez_hormuz.html")
@@ -1320,6 +1366,10 @@ if mlflow is not None:
                 from mlflow.models import infer_signature
                 x_sample = SPLITS["test"].select("chokepoint", *FEATS_NUM).limit(5).toPandas()
                 sig = infer_signature(x_sample, test_pred["forecast"].to_numpy()[:len(x_sample)])
+            except Exception as e:
+                sig = None
+                print(f"no model signature ({type(e).__name__}: {str(e)[:160]}); Unity Catalog will refuse it")
+            try:
                 if ENGINE.startswith("Spark"):
                     import mlflow.spark
                     MODEL_INFO = mlflow.spark.log_model(
@@ -1328,10 +1378,25 @@ if mlflow is not None:
                 else:
                     import mlflow.sklearn
                     MODEL_INFO = mlflow.sklearn.log_model(model, "model", signature=sig)
-                print(f"model logged: {MODEL_INFO.model_uri}")
+                MODEL_ENGINE = ENGINE
+                print(f"model logged ({MODEL_ENGINE}): {MODEL_INFO.model_uri}")
             except Exception as e:  # e.g. Spark model writes need Hadoop natives on Windows, or a volume on Serverless
                 print(f"model not logged ({type(e).__name__}: {str(e)[:200]}); the run keeps its "
                       "parameters, metrics and files")
+            if MODEL_INFO is None and REGISTER_FALLBACK and ENGINE.startswith("Spark"):
+                # Registration needs a loggable model; the scores and metrics above stay the Spark model's.
+                try:
+                    import mlflow.sklearn
+                    sk_model, _, _ = fit_sklearn(SPLITS["refit"], SPLITS["test"])
+                    MODEL_INFO = mlflow.sklearn.log_model(sk_model, "model_sklearn", signature=sig)
+                    MODEL_ENGINE = f"{SK_ENGINE} (refitted for registration)"
+                    print(f"NOTE: the Spark ML model could not be logged, so a {SK_ENGINE} refitted on the same "
+                          f"weeks (before {TEST_START}) is logged for registration instead: {MODEL_INFO.model_uri}. "
+                          f"The registered engine differs from the engine that produced every score and metric "
+                          f"above ({ENGINE}).")
+                except Exception as e:
+                    print(f"scikit-learn model for registration not logged ({type(e).__name__}: {str(e)[:200]})")
+            mlflow.log_param("logged_model_engine", MODEL_ENGINE or "none")
         print(f"MLflow run logged: {RUN_ID} | experiment {EXPERIMENT} | {len(metrics)} metrics")
     except Exception as e:  # the tracking server or the experiment path refused the run
         print(f"MLflow run not logged ({type(e).__name__}: {str(e)[:200]})")
@@ -1347,7 +1412,8 @@ else:
         mlflow.set_registry_uri("databricks-uc")
         mv = mlflow.register_model(MODEL_INFO.model_uri, N("chokepoint_forecaster"))
         REGISTERED = f"{N('chokepoint_forecaster')} version {mv.version}"
-        print(f"registered {REGISTERED}")
+        print(f"registered {REGISTERED} | engine: {MODEL_ENGINE}"
+              + ("" if MODEL_ENGINE == ENGINE else f" | NOT the scoring engine ({ENGINE})"))
     except Exception as e:
         print(f"model registration failed ({type(e).__name__}: {str(e)[:200]}); the run and its model are "
               "logged but not registered")
@@ -1360,7 +1426,7 @@ else:
 
 # COMMAND ----------
 
-print("Rerouting (Spark SQL, matched to route_shift within 1e-9):")
+print(f"Rerouting (Spark SQL, matched to route_shift within {MATCH_TOL:g}):")
 for t in MAIN_TYPES:
     r = red[t]
     if r["ratio"] is None:
@@ -1373,13 +1439,24 @@ print(f"  Hormuz, all ships: {num(h['change'], '+.1f')} ships/day ({verdict(h['c
       f"{h['method']} method), against {num(h['before'])}/day before; the plain mean over weeks "
       f"{SETTLED[0]}-{SETTLED[-1]} was {num(h['settled_level'])}/day")
 print(f"\nEarly flag ({ENGINE}, test {TEST_START} to {LAST_WEEK}):")
-print(f"  forecast error: the model {ALL['model_vs_naive']} the same-week-last-year baseline "
+print(f"  forecast error (planned baseline): the model {ALL['model_vs_naive']} the same week last year "
       f"(MAE {ALL['model_mae']:.3f} vs {ALL['naive_mae']:.3f}, log scale)")
-print(f"  real drops flagged: {len(caught)} of {len(drops)} chokepoint-episodes"
-      + (f"; the first flag came {lags.min()} to {lags.max()} weeks after the listed start" if len(caught) else ""))
+print(f"  forecast error (added after the plan; a harder bar): the model {ALL['model_vs_last_week']} last week's "
+      f"value carried forward (MAE {ALL['model_mae']:.3f} vs {ALL['last_week_mae']:.3f})")
+cats = FIRST["measured"].value_counts()
+print(f"  {len(FIRST)} episode-chokepoint pairs scored: " + ", ".join(f"{n} {c}" for c, n in cats.items()))
+print(f"  real drops flagged: {len(caught)} of {len(drops)}"
+      + (f"; the first flag came {LAG_RANGE}" if len(caught) else ""))
 missed = drops[drops["first_flag"].isna()]
 if len(missed):
-    print("  not flagged: " + ", ".join(f"{r['episode']} at {r['chokepoint']}" for _, r in missed.iterrows()))
+    print("  real drops not flagged: " + ", ".join(f"{r['episode']} at {r['chokepoint']}" for _, r in missed.iterrows()))
+print(f"  pairs without a measured drop: {len(rest_hit)} of {len(rest)} had in-window flags "
+      f"({int(rest['flags_in_window'].sum())} flags in all)")
+print(f"  flagged weeks counted in more than one episode window: {len(shared)}")
+inw = test_pred[test_pred["flagged"] & ~test_pred["outside"]]
+inw_by = inw.groupby("chokepoint")["target"].agg(["size", "median"]).sort_values("size", ascending=False)
+print(f"  in-window flags by chokepoint ({len(inw)} in all; median actual ships/day of the flagged weeks): "
+      + ", ".join(f"{cp} {int(r['size'])} ({np.expm1(r['median']):.1f}/day)" for cp, r in inw_by.iterrows()))
 print(f"  false-flag rate: {FF_RATE:.2%} ({FF_K} of {FF_N:,} chokepoint-weeks outside every window); "
       f"{len(OUT)} out-of-window flags are listed in section 8")
 if len(OUT):
@@ -1397,14 +1474,15 @@ if len(OUT):
 # MAGIC - **One model and one band for very different chokepoints.** The band is a single relative width,
 # MAGIC   set on all 28 chokepoints together, so a chokepoint with naturally jumpy weekly counts can be
 # MAGIC   flagged more often than a steady one. The out-of-window list shows where the flags fall.
-# MAGIC - **The baseline is a low bar.** It was fixed in advance as the same week a year earlier. The model
-# MAGIC   also sees last week's count, which the baseline does not, so a win over it shows the model is
-# MAGIC   usable, not that it is good. A last-week baseline was not part of the plan and is not tested here.
+# MAGIC - **The planned baseline is a low bar.** It was fixed in advance as the same week a year earlier.
+# MAGIC   The model also sees last week's count, which that baseline does not, so a win over it shows the
+# MAGIC   model is usable, not that it is good. The last-week baseline was added after the plan as the
+# MAGIC   harder test; its result is printed above next to the planned one.
 # MAGIC - **"Early" means within the episode, not ahead of it.** The forecast uses last week's count, so a
 # MAGIC   flag can come no sooner than the first week whose traffic actually fell; a flag before the listed
 # MAGIC   start means traffic fell before that date.
 # MAGIC - **The episode list is hand-made.** A flag outside every window is counted as false, but some may
 # MAGIC   be real events that `EPISODES` does not list; that is why each one is printed.
 # MAGIC - **Port-level warnings are a separate model.** The repo's weekly port disruption warning
-# MAGIC   (LightGBM over about 690 ports) is described in
+# MAGIC   (LightGBM, port by port) is described in
 # MAGIC   [`src/ml/disruption_warning/README.md`](https://github.com/Zanderl1987/ShippingDataPipeline/blob/main/src/ml/disruption_warning/README.md).
