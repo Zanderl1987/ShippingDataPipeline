@@ -43,7 +43,7 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install -q "plotly>=5.22" "polars>=1.0" "mlflow-skinny[databricks]>=2.16" "huggingface_hub>=0.24" "scikit-learn>=1.9"
+# MAGIC %pip install -q "plotly>=5.22" "polars>=1.0" "mlflow-skinny[databricks]>=2.16" "huggingface_hub>=0.24" "scikit-learn>=1.2"
 
 # COMMAND ----------
 
