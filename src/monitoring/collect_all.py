@@ -27,6 +27,9 @@ class CollectorDef:
     collect_fn: Callable[..., Any]
     requires_key: str | None = None
     schedule: str = "daily"  # daily, weekly, ondemand
+    #: False: a failure is reported but does not fail the run. For sources
+    #: down on the provider's side, so they recover without a code change.
+    blocking: bool = True
 
 
 @dataclass
@@ -40,6 +43,7 @@ class CollectionResult:
     rows_written: int = 0
     duration_ms: int = 0
     error: str | None = None
+    blocking: bool = True
 
 
 @dataclass
@@ -58,7 +62,13 @@ class CollectionReport:
 
     @property
     def failed(self) -> int:
-        return sum(1 for r in self.results if not r.success)
+        """Failures that fail the run."""
+        return sum(1 for r in self.results if not r.success and r.blocking)
+
+    @property
+    def failed_nonblocking(self) -> int:
+        """Failures reported but not counted against the run."""
+        return sum(1 for r in self.results if not r.success and not r.blocking)
 
     @property
     def total_rows(self) -> int:
@@ -439,6 +449,11 @@ def get_collectors() -> list[CollectorDef]:
                 ),
                 requires_key="aisstream_api_key",
                 schedule="daily",
+                # stream.aisstream.io has timed out every WebSocket handshake
+                # since at least 2026-11-26, from CI and locally, while the
+                # website answers. A beta service with no SLA: keep trying
+                # daily, but don't let it hold the whole job red.
+                blocking=False,
             )
         )
     except ImportError as e:
@@ -736,6 +751,7 @@ def run_collector(
             success=False,
             duration_ms=duration_ms,
             error=str(e),
+            blocking=collector.blocking,
         )
 
         # Send error notification
@@ -840,10 +856,11 @@ def run_all_collectors(
     # Log summary
     duration = (report.completed_at - report.started_at).total_seconds()
     logger.info(
-        "Collection complete: %d succeeded, %d failed, %d skipped, "
-        "%d total rows, %.1fs total duration",
+        "Collection complete: %d succeeded, %d failed, %d failed (not blocking), "
+        "%d skipped, %d total rows, %.1fs total duration",
         report.succeeded,
         report.failed,
+        report.failed_nonblocking,
         len(report.skipped),
         report.total_rows,
         duration,
@@ -876,13 +893,19 @@ def print_collection_report(report: CollectionReport) -> None:
         duration = (report.completed_at - report.started_at).total_seconds()
         print(f"Duration: {duration:.1f}s")
 
-    print(f"\nResults: {report.succeeded} succeeded, {report.failed} failed")
+    results_line = f"\nResults: {report.succeeded} succeeded, {report.failed} failed"
+    if report.failed_nonblocking:
+        results_line += f", {report.failed_nonblocking} failed (not blocking)"
+    print(results_line)
     print(f"Total rows: {report.total_rows:,}")
 
     if report.results:
         print("\n--- Details ---")
         for result in report.results:
-            status = "OK" if result.success else "FAIL"
+            if result.success:
+                status = "OK"
+            else:
+                status = "FAIL" if result.blocking else "FAIL, not blocking"
             duration_str = (
                 f"{result.duration_ms / 1000:.1f}s" if result.duration_ms else "N/A"
             )

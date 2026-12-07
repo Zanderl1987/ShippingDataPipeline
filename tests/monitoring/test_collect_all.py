@@ -79,6 +79,24 @@ class TestExitCode:
         report.curation_errors = ["boom"]
         assert exit_code(report) == EXIT_PARTIAL
 
+    def test_non_blocking_failure_does_not_fail_the_run(self) -> None:
+        report = CollectionReport(started_at=datetime.now())
+        report.results = [
+            CollectionResult(source="a", success=True),
+            CollectionResult(source="b", success=False, blocking=False),
+        ]
+        assert report.failed == 0
+        assert report.failed_nonblocking == 1
+        assert exit_code(report) == 0
+
+    def test_blocking_failure_still_fails_beside_a_non_blocking_one(self) -> None:
+        report = CollectionReport(started_at=datetime.now())
+        report.results = [
+            CollectionResult(source="a", success=False),
+            CollectionResult(source="b", success=False, blocking=False),
+        ]
+        assert exit_code(report) == EXIT_PARTIAL
+
     def test_partial_is_not_python_crash_code(self) -> None:
         # An uncaught exception exits 1; that must never be read as "publish".
         assert EXIT_PARTIAL not in (0, 1)
@@ -102,6 +120,14 @@ class TestCollectors:
         assert collector.name == "test"
         assert collector.schedule == "daily"
         assert collector.requires_key is None
+        assert collector.blocking is True
+
+    def test_aisstream_is_non_blocking(self) -> None:
+        # Its server has timed out every handshake since at least 2026-11-26;
+        # it still runs and reports, but must not turn the job red.
+        by_name = {c.name: c for c in get_collectors()}
+        assert by_name["aisstream"].blocking is False
+        assert sum(not c.blocking for c in by_name.values()) == 1
 
 
 class TestRunCollector:
@@ -185,6 +211,20 @@ class TestRunCollector:
         result = run_collector(collector, mock_tracker, mock_notifier, force=True)
         assert result.success is False
         assert "Test error" in result.error
+        assert result.blocking is True
+
+    def test_run_collector_error_non_blocking(self) -> None:
+        collector = CollectorDef(
+            name="test",
+            collect_fn=MagicMock(side_effect=TimeoutError("handshake")),
+            blocking=False,
+        )
+        mock_tracker = MagicMock()
+        mock_tracker.get_staleness_hours.return_value = None
+
+        result = run_collector(collector, mock_tracker, MagicMock(), force=True)
+        assert result.success is False
+        assert result.blocking is False
 
 
 class TestRunAllCollectorsCuration:
@@ -258,6 +298,21 @@ class TestPrintReport:
         captured = capsys.readouterr()
         assert "COLLECTION REPORT" in captured.out
         assert "test" in captured.out
+
+    def test_print_report_marks_non_blocking_failure(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        report = CollectionReport(
+            started_at=datetime.now(),
+            results=[
+                CollectionResult(source="ok", success=True),
+                CollectionResult(source="ais", success=False, blocking=False, error="x"),
+            ],
+        )
+        print_collection_report(report)
+        out = capsys.readouterr().out
+        assert "1 succeeded, 0 failed, 1 failed (not blocking)" in out
+        assert "[FAIL, not blocking] ais" in out
 
 
 class TestTrackerNameMismatch:
