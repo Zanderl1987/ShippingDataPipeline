@@ -223,6 +223,57 @@ def num(v, spec: str = ".1f") -> str:
     return "n/a" if v is None or pd.isna(v) else format(v, spec)
 
 
+# ---- Tufte sparkline tables: word-sized lines inside a table, numbers beside them ----
+GLANCE_CSS = (
+    "<style>.gl{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;font-size:13px;color:" + INK + ";"
+    "border-collapse:collapse;font-variant-numeric:tabular-nums;margin:4px 0 12px}"
+    ".gl th{font-weight:600;color:" + INK2 + ";text-align:right;padding:4px 0 4px 18px;"
+    "border-bottom:1px solid " + AXIS + "}"
+    ".gl td{text-align:right;padding:3px 0 3px 18px;vertical-align:middle}"
+    ".gl th:first-child,.gl td:first-child{text-align:left;padding-left:0}"
+    ".gl td.sp{padding-left:14px}.gl .mut{color:" + MUTED + "}"
+    ".gl tr.grp td{padding-top:10px;font-weight:600;color:" + INK2 + ";text-align:left}"
+    ".glcap{font-family:system-ui,sans-serif;font-size:12px;color:" + INK2 + ";margin:0 0 4px}</style>")
+
+
+def spark_svg(values, w=130, h=22, color=MUTED, accent=None):
+    """A sparkline: the series as a thin line, the middle half of its values as a faint band (the
+    'normal range'), and the latest value as a dot. No axes: the table cells beside it carry the numbers."""
+    v = np.asarray(values, dtype=float)
+    v = v[np.isfinite(v)]
+    if len(v) < 2:
+        return ""
+    lo, hi = float(v.min()), float(v.max())
+    span = (hi - lo) or 1.0
+
+    def y(val):
+        return h - 2.5 - (val - lo) / span * (h - 5)
+
+    xs = np.linspace(1.5, w - 3.5, len(v))
+    q1, q3 = np.percentile(v, [25, 75])
+    pts = " ".join(f"{a:.1f},{y(b):.1f}" for a, b in zip(xs, v))
+    return (f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}" style="vertical-align:middle">'
+            f'<rect x="0" y="{y(q3):.1f}" width="{w}" height="{max(y(q1) - y(q3), 0.5):.1f}" '
+            f'fill="{GRID}" opacity="0.7"/>'
+            f'<polyline points="{pts}" fill="none" stroke="{color}" stroke-width="1.2" stroke-linejoin="round"/>'
+            f'<circle cx="{xs[-1]:.1f}" cy="{y(v[-1]):.1f}" r="2.3" fill="{accent or PALETTE[0]}"/></svg>')
+
+
+def glance(headers, rows, caption=None):
+    """Render a sparkline table. rows: lists of cell HTML; a row given as a plain string is a group label."""
+    body = "".join(f'<tr class="grp"><td colspan="{len(headers)}">{r}</td></tr>' if isinstance(r, str)
+                   else "<tr>" + "".join(f'<td class="sp">{c}</td>' if str(c).startswith("<svg") else f"<td>{c}</td>"
+                                         for c in r) + "</tr>" for r in rows)
+    cap = f'<div class="glcap">{caption}</div>' if caption else ""
+    html(GLANCE_CSS + cap + '<table class="gl"><tr>' + "".join(f"<th>{x}</th>" for x in headers) + "</tr>"
+         + body + "</table>")
+
+
+def pct_cell(x, digits=0):
+    """A signed percent change in text ink: the sign carries direction, so color is not needed."""
+    return "&ndash;" if x is None or not np.isfinite(x) else f"{x:+.{digits}%}"
+
+
 # ---- the repo's reference module and its Spark SQL rebuild ----
 NOTEBOOK_DIR = os.getcwd()
 REPO_ROOT = os.path.abspath(os.path.join(NOTEBOOK_DIR, "..", ".."))
@@ -471,6 +522,109 @@ fig.update_layout(title="Ships per day through four chokepoints, weekly mean",
                   yaxis_title="ships per day (all types)")
 show(fig, subtitle="From gold_weekly_transits. Sections 5 and 6 measure the changes; this chart only shows "
                    "the weekly series.")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### All 28 chokepoints at a glance
+# MAGIC One row per chokepoint: the weekly series as a sparkline (the faint band is the middle half of its weeks,
+# MAGIC the dot is the latest week), then the numbers. Rows are sorted by the change against the 2023 average,
+# MAGIC the last full year before the Red Sea attacks, so the rerouting reads from the top and bottom of the table.
+
+# COMMAND ----------
+
+wk = sql("""
+    SELECT week_start, chokepoint, transits FROM {gold_weekly_transits} WHERE ship_type = 'total'
+""").toPandas()
+wk["week_start"] = pd.to_datetime(wk["week_start"])
+wide = wk.pivot_table(index="week_start", columns="chokepoint", values="transits").sort_index()
+base23 = wide[wide.index.year == 2023].mean()
+recent = wide.tail(4).mean()
+glance_rows = []
+for cp in (recent / base23 - 1).sort_values().index:
+    s_ = wide[cp].dropna()
+    glance_rows.append([cp, spark_svg(s_.values), f"{base23[cp]:,.1f}", f"{recent[cp]:,.1f}",
+                        pct_cell(recent[cp] / base23[cp] - 1), f"{s_.min():,.0f}&ndash;{s_.max():,.0f}"])
+glance(["Chokepoint", f"Weekly, {wide.index[0]:%Y}&ndash;{wide.index[-1]:%Y}", "2023 avg", "Last 4 wk", "Change",
+        "Weekly range"], glance_rows,
+       caption=f"Ships per day, all types, weekly mean. Latest week starts {wide.index[-1]:%Y-%m-%d}.")
+
+# COMMAND ----------
+
+# Small multiples: every chokepoint on the same axes, indexed to its own 2023 average, so a 60% drop at a
+# small strait and at a large canal look the same size. Sorted as in the table above. Chokepoints that
+# averaged under 5 ships a day in 2023 are left out: an index on so small a base is mostly noise.
+MIN_BASE = 5
+ORDERED = [cp for cp in (recent / base23 - 1).sort_values().index if base23[cp] >= MIN_BASE]
+SMALL = sorted(set(base23.index) - set(ORDERED))
+idx23 = (wide / base23 * 100).clip(upper=250)
+n_cols = 7
+n_rows = -(-len(ORDERED) // n_cols)
+fig = make_subplots(rows=n_rows, cols=n_cols, shared_xaxes=True, shared_yaxes=True, vertical_spacing=0.07,
+                    horizontal_spacing=0.015, subplot_titles=ORDERED)
+for i, cp in enumerate(ORDERED):
+    r, c = divmod(i, n_cols)
+    s_ = idx23[cp].dropna()
+    fig.add_trace(go.Scatter(x=s_.index, y=s_.values, mode="lines", line=dict(width=1.2, color=PALETTE[0]),
+                             showlegend=False, hovertemplate="%{x|%Y-%m-%d}: %{y:.0f}<extra>" + cp + "</extra>"),
+                  row=r + 1, col=c + 1)
+    fig.add_hline(y=100, line=dict(color=AXIS, width=1), row=r + 1, col=c + 1)
+fig.update_annotations(font=dict(size=11, color=INK2))
+fig.update_yaxes(range=[0, 250], tickvals=[0, 100, 200], showgrid=False)
+fig.update_xaxes(nticks=3, tickformat="%Y", showgrid=False)
+fig.update_layout(title="Every chokepoint against its own 2023 average (= 100), weekly")
+show(fig, height=640, subtitle="Same scale in every panel; values above 250 are cut off at the top. Sorted from the "
+                               f"largest fall (top left) to the largest rise. Left out (under {MIN_BASE} ships a day "
+                               f"in 2023): {', '.join(SMALL)}.")
+
+# COMMAND ----------
+
+# Slope chart: which ship types left Suez and which turned up at the Cape. One line per ship type from the
+# 2023 average to the last 26 weeks, labelled at both ends instead of through a legend.
+mix = sql("""
+    SELECT chokepoint, ship_type, week_start, transits FROM {gold_weekly_transits}
+    WHERE chokepoint IN ('Suez Canal', 'Cape of Good Hope') AND ship_type <> 'total'
+""").toPandas()
+mix["week_start"] = pd.to_datetime(mix["week_start"])
+last26 = mix["week_start"].max() - pd.Timedelta(weeks=25)
+before = mix[mix["week_start"].dt.year == 2023].groupby(["chokepoint", "ship_type"])["transits"].mean()
+after = mix[mix["week_start"] >= last26].groupby(["chokepoint", "ship_type"])["transits"].mean()
+types = sorted(mix["ship_type"].unique(), key=lambda t: -before.get(("Suez Canal", t), 0))
+
+
+def spread(vals, gap):
+    """Label positions: the values, nudged apart so no two labels sit closer than `gap`."""
+    order_ = np.argsort(vals)
+    pos = np.asarray(vals, dtype=float)[order_].copy()
+    for k in range(1, len(pos)):
+        pos[k] = max(pos[k], pos[k - 1] + gap)
+    out = np.empty_like(pos)
+    out[order_] = pos
+    return out
+
+
+fig = make_subplots(rows=1, cols=2, shared_yaxes=True, horizontal_spacing=0.22,
+                    subplot_titles=["Suez Canal", "Cape of Good Hope"])
+top = max(before.max(), after.max())
+for j, cp in enumerate(["Suez Canal", "Cape of Good Hope"], 1):
+    ends = {x: np.array([(before if x == 0 else after).get((cp, t), 0.0) for t in types]) for x in (0, 1)}
+    label_y = {x: spread(v, top * 0.045) for x, v in ends.items()}
+    for i, t in enumerate(types):
+        name = t.replace("_", " ")
+        a, b = ends[0][i], ends[1][i]
+        fig.add_trace(go.Scatter(x=[0, 1], y=[a, b], mode="lines+markers", showlegend=False,
+                                 line=dict(width=2, color=PALETTE[i % len(PALETTE)]), marker=dict(size=8),
+                                 hovertemplate=f"{name}: %{{y:.1f}} ships/day<extra>{cp}</extra>"), row=1, col=j)
+        for x, val, anchor in [(0, a, "right"), (1, b, "left")]:
+            fig.add_annotation(x=x, y=label_y[x][i], text=(f"{name} {val:.0f}" if x == 0 else f"{val:.0f} {name}"),
+                               showarrow=False, xanchor=anchor, xshift=-8 if x == 0 else 8,
+                               font=dict(size=11, color=INK2), row=1, col=j)
+fig.update_xaxes(tickvals=[0, 1], ticktext=["2023 average", "last 26 weeks"], range=[-0.55, 1.55], showgrid=False)
+fig.update_yaxes(rangemode="tozero", showgrid=False)
+fig.update_yaxes(title="ships per day", row=1, col=1)
+fig.update_layout(title="Which ships left Suez, and which went round the Cape")
+show(fig, height=460, subtitle=f"Mean ships per day by type. Last 26 weeks: from {last26:%Y-%m-%d}. Labels sit at "
+                               "both ends of each line, so no legend is needed.")
 
 # COMMAND ----------
 
