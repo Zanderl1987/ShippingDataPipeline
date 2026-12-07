@@ -39,7 +39,7 @@ INDEX_URL = f"{BASE_URL}/index-aistrack.html"
 
 _TRACK_FILE = re.compile(r"ais-track-(\d{4})-(\d{2})\.parquet")
 
-#: Source columns kept (everything but `geometry`), in file order.
+#: Table columns, in file order: every source column but `geometry`.
 COLUMNS = [
     "mmsi",
     "vessel_name",
@@ -57,6 +57,10 @@ COLUMNS = [
     "start_time",
     "end_time",
 ]
+
+#: Table column -> NOAA's name, where they differ. NOAA renamed these in every
+#: published file by 2026-12 (the table keeps the original names).
+SOURCE_NAMES = {"status": "navigation_status", "length": "vessel_length"}
 
 
 def _parse_index(html: str) -> list[date]:
@@ -99,18 +103,31 @@ def _months_to_fetch(available: list[date], stored: set[date], bulk: bool) -> li
     return [m for m in missing if m > newest]
 
 
+def _select_sql(url: str) -> str:
+    """SELECT for one track file: table column names, no geometry.
+
+    Times are TIMESTAMP WITH TIME ZONE in the file; they are stored as naive
+    UTC, independent of the session's time zone.
+    """
+    cols = []
+    for c in COLUMNS:
+        src = SOURCE_NAMES.get(c, c)
+        if c.endswith("_time"):
+            cols.append(f"timezone('UTC', {src}) AS {c}")
+        elif src != c:
+            cols.append(f"{src} AS {c}")
+        else:
+            cols.append(c)
+    return f"SELECT {', '.join(cols)} FROM read_parquet('{url}')"
+
+
 def _read_month(month: date) -> pl.DataFrame:
     """Read one month's tracks, all columns but the geometry, from Azure."""
     url = f"{BASE_URL}/ais-track-{month:%Y-%m}.parquet"
     conn = duckdb.connect()
     try:
         conn.execute("INSTALL httpfs; LOAD httpfs;")
-        cols = ", ".join(
-            # TIMESTAMP_NS -> TIMESTAMP to match the table.
-            f"CAST({c} AS TIMESTAMP) AS {c}" if c.endswith("_time") else c
-            for c in COLUMNS
-        )
-        return conn.execute(f"SELECT {cols} FROM read_parquet('{url}')").pl()
+        return conn.execute(_select_sql(url)).pl()
     finally:
         conn.close()
 

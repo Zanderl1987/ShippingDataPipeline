@@ -8,10 +8,12 @@ import polars as pl
 import pytest
 
 from src.collectors.noaa_marinecadastre import (
+    COLUMNS,
     INDEX_URL,
     TABLE,
     _months_to_fetch,
     _parse_index,
+    _select_sql,
     collect_vessel_tracks,
 )
 from src.storage.writer import get_db_path, init_db
@@ -98,6 +100,44 @@ def _stored() -> list[tuple]:
         ).fetchall()
     finally:
         conn.close()
+
+
+class TestSelectSql:
+    """The SELECT run against NOAA's file, on a local file shaped like it.
+
+    `_read_month` is mocked everywhere else, so this is the only test that sees
+    NOAA's column names. NOAA renamed `status` and `length` in every published
+    file (found 2026-12-07); the collector failed on every CI run until then.
+    """
+
+    def test_reads_current_noaa_schema_into_table_names(self, tmp_path) -> None:
+        path = (tmp_path / "ais-track-2026-06.parquet").as_posix()
+        conn = duckdb.connect()
+        try:
+            conn.execute("SET TimeZone = 'America/New_York'")
+            conn.execute(
+                f"""COPY (SELECT 366000001::INTEGER AS mmsi, 'A' AS vessel_name,
+                    'IMO1' AS imo, 'C' AS call_sign, 70::INTEGER AS vessel_type,
+                    'Cargo' AS vessel_type_name, 5::INTEGER AS navigation_status,
+                    199.5::FLOAT AS vessel_length, 30::INTEGER AS width,
+                    9.25::FLOAT AS draft, 70::INTEGER AS cargo, 'A' AS transceiver,
+                    60::INTEGER AS duration_minutes,
+                    TIMESTAMPTZ '2026-06-01 01:00:00+00' AS start_time,
+                    TIMESTAMPTZ '2026-06-01 02:00:00+00' AS end_time,
+                    'LINESTRING (0 0, 1 1)' AS geometry)
+                TO '{path}' (FORMAT parquet)"""
+            )
+            df = conn.execute(_select_sql(path)).pl()
+        finally:
+            conn.close()
+
+        assert df.columns == COLUMNS
+        row = df.row(0, named=True)
+        assert row["status"] == 5
+        assert row["length"] == pytest.approx(199.5)
+        # Stored as naive UTC whatever the session's time zone.
+        assert row["start_time"] == datetime(2026, 6, 1, 1)
+        assert row["end_time"] == datetime(2026, 6, 1, 2)
 
 
 class TestCollectVesselTracks:
