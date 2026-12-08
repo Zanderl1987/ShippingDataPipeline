@@ -110,15 +110,19 @@ the datasets) and [`notebooks/databricks/shipping_lakehouse.py`](notebooks/datab
 (Databricks: Delta tables, the route-shift measurement rebuilt in Spark SQL and matched to
 `route_shift`, a chokepoint early-flag model with MLflow, and a streaming ingest replay).
 
-## Data Sources (19 collectors)
+## Data Sources (45 collectors)
+
+45 collectors from 35 sources. Some sources feed several collectors: IMF PortWatch 6, Digitraffic 4,
+and Open-Meteo and OilPriceAPI 2 each. The full registry is `get_collectors()` in
+[`src/monitoring/collect_all.py`](src/monitoring/collect_all.py).
 
 ### AIS Tracking (No Auth)
 | Collector | Data | Schedule |
 |-----------|------|----------|
 | Axiomancer | Global AIS positions, tanker filter | Daily |
-| Open-Meteo | Marine weather forecasts | Daily |
+| Open-Meteo | Marine weather forecasts + land weather | Daily |
 | Eagle Intelligence | Chokepoint risk scores (6 straits) | Daily |
-| Digitraffic | Baltic Sea AIS positions + vessels + port calls (Finnish ports) | Daily / Weekly |
+| Digitraffic | Baltic Sea AIS positions + vessels + port calls + ports (Finnish ports) | Daily / Weekly |
 
 ### AIS Tracking (Free Registration)
 | Collector | Data | Auth |
@@ -145,13 +149,43 @@ the datasets) and [`notebooks/databricks/shipping_lakehouse.py`](notebooks/datab
 | TankerMap | Live tanker positions, port calls | None |
 | Hormuz Monitor | Risk scores, oil prices, VLCC rates | API key |
 | OilPriceAPI | Oil price benchmarks + freight indices | API key |
+| FRED | WTI and Brent daily prices | None (CSV) |
+
+### Trade & Agriculture
+| Collector | Data | Auth |
+|-----------|------|------|
+| US Census intltrade | Monthly US imports and exports by HS code and partner | API key |
+| USDA Export Sales | Weekly corn, soybean and wheat export sales by destination | None |
+| USDA WASDE | Monthly supply-and-demand balance sheets, each report as published | None |
+| Eurostat Comext | EU trade with every partner country | None (SDMX) |
+| Eurostat maritime | Annual freight through EU ports (`mar_go_aa`) | None |
+
+### Ports, Freight & Registries
+| Collector | Data | Auth |
+|-----------|------|------|
+| UN/LOCODE | Global port and location code list (116K+ locations) | None |
+| USACE principal ports | Annual cargo tonnage for ~150 US ports | None (ArcGIS) |
+| Port of Los Angeles | Monthly container throughput (TEU) | None |
+| Singapore MPA | Vessel arrivals, calls and fleet registry | None |
+| Seafarer Index | Vessel and port registry | None |
+| NYSHEX NYFI | Weekly container-freight index | API key |
+| FreightPulse | Marine bunker and road diesel prices | None |
+| BTS T-100 | US air cargo freight by route | None |
+
+### Risk, Weather & Macro
+| Collector | Data | Auth |
+|-----------|------|------|
+| OFAC SDN | Sanctioned people, companies and vessels (daily) | None |
+| NY Fed GSCPI | Global Supply Chain Pressure Index (monthly) | None |
+| NOAA ERDDAP | Sea surface temperature (MUR SST) | None |
+| NOAA Storm Events | Severe weather with damage estimates | None |
 
 ## Project Structure
 
 ```
 src/
 ├── config.py              # Environment-based configuration
-├── collectors/            # 16 data source collectors
+├── collectors/            # Collector modules (45 registered collectors)
 │   ├── axiomancer.py      # Global AIS (no auth)
 │   ├── open_meteo.py      # Marine weather
 │   ├── eagle_intelligence.py  # Chokepoint risk
@@ -168,7 +202,7 @@ src/
 │   ├── oilpriceapi.py     # Oil benchmarks + freight indices
 │   └── ...
 ├── storage/               # DuckDB + Parquet storage
-│   ├── schema.py          # 14 table definitions
+│   ├── schema.py          # 40 table definitions
 │   ├── writer.py          # write_raw(), write_curated()
 │   ├── reader.py          # query(), read_dataset()
 │   └── tracker.py         # SourceTracker, TimedCollector
@@ -184,7 +218,7 @@ src/
 
 - **DuckDB** — SQL query engine (`storage/pipeline.db`)
 - **Parquet** — Columnar file storage (`storage/parquet/raw/{source}/`)
-- **14 tables:** ais_positions, vessels, port_calls, ports, marine_weather, weather, trade_flow, freight_rates, chokepoint_status, oil_inventories, chokepoint_transits, oil_prices, oil_trade, source_tracking
+- **40 tables** defined in `src/storage/schema.py` (37 data tables plus the `schema_migrations`, `lineage_events` and `source_tracking` bookkeeping tables): air_cargo, ais_positions, carriers, chokepoint_profiles, chokepoint_status, chokepoint_transits, disruption_events, freight_rates, fuel_prices, lineage_events, marine_weather, maritime_freight, oil_inventories, oil_prices, oil_trade, port_activity, port_calls, port_congestion, port_metrics, port_profiles, port_tonnage_us, port_volumes, ports, sanctions, schema_migrations, source_tracking, storm_events, supply_chain_disruptions, supply_chain_index, trade_flow, trade_nowcast, us_export_sales, us_trade_partners, us_trade_products, usda_wasde, vessel_registry, vessel_safety, vessel_tracks_us, vessels, weather
 
 ### Querying Data
 
