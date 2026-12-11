@@ -35,16 +35,23 @@ _MONTHS = {
 
 
 def _parse_nyfed_date(text: str) -> date | None:
-    """Parse NY Fed date strings like ``30-Sep-1997`` into a date."""
-    match = re.fullmatch(r"(\d{1,2})-([A-Za-z]{3})-(\d{4})", text.strip())
+    """Parse NY Fed date strings like ``30-Sep-1997`` or ``30-Sep-97`` into a date.
+
+    The file switched to two-digit years around 2026-12-04, and every row stopped parsing.
+    The series starts in 1997, so 90-99 are 19xx and the rest 20xx.
+    """
+    match = re.fullmatch(r"(\d{1,2})-([A-Za-z]{3})-(\d{4}|\d{2})", text.strip())
     if not match:
         return None
     day_text, month_name, year_text = match.groups()
     month = _MONTHS.get(month_name.lower())
     if month is None:
         return None
+    year = int(year_text)
+    if len(year_text) == 2:
+        year += 1900 if year >= 90 else 2000
     try:
-        return date(int(year_text), month, int(day_text))
+        return date(year, month, int(day_text))
     except ValueError:
         return None
 
@@ -111,8 +118,9 @@ def collect_gscpi_data(tracker: SourceTracker | None = None) -> int:
         df = parse_gscpi_csv(content)
         tc.rows_fetched = df.height
         if df.height == 0:
-            logger.warning("No GSCPI records parsed")
-            return 0
+            # The file always holds the whole series from 1997, so zero rows means the
+            # download or its format broke. Fail rather than report a quiet success.
+            raise ValueError("No GSCPI records parsed (download failed or the file format changed)")
 
         logger.info("Writing %d GSCPI records", df.height)
         count = write_raw(SOURCE, df, table_name="supply_chain_index")

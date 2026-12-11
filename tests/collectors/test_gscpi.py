@@ -73,3 +73,34 @@ def test_collect_gscpi(
     assert count == 3
     mock_fetch.assert_called_once()
     mock_write.assert_called_once()
+
+
+def test_parse_nyfed_date_two_digit_year() -> None:
+    # The live file's format since ~2026-12-04 (rows "30-Sep-97" ... "30-Nov-26").
+    assert _parse_nyfed_date("30-Sep-97").isoformat() == "1997-09-30"
+    assert _parse_nyfed_date("30-Nov-26").isoformat() == "2026-11-30"
+
+
+def test_parse_gscpi_csv_two_digit_years() -> None:
+    csv = "Date,10/1/2026,11/1/2026\n30-Sep-97,#N/A,-0.49\n30-Nov-26,#N/A,1.0787\n"
+    df = parse_gscpi_csv(csv)
+    assert [d.isoformat() for d in df["index_date"]] == ["1997-09-30", "2026-11-30"]
+
+
+@patch("src.collectors.gscpi.write_raw")
+@patch("src.collectors.gscpi.fetch_gscpi_data")
+def test_collect_gscpi_fails_when_nothing_parses(
+    mock_fetch: MagicMock,
+    mock_write: MagicMock,
+    mock_settings: None,
+) -> None:
+    from src.storage.writer import init_db
+
+    init_db()
+    mock_fetch.return_value = "Date,x\n30/09/1997,0.1\n"
+
+    from src.collectors.gscpi import collect_gscpi_data
+
+    with pytest.raises(ValueError, match="No GSCPI records parsed"):
+        collect_gscpi_data()
+    mock_write.assert_not_called()

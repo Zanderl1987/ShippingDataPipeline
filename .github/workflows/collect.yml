@@ -29,7 +29,43 @@ env:
   HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
 jobs:
+  # GitHub starts the 06:00 schedule 8-16 h late, so this workflow is also started by
+  # workflow_dispatch (pipeline-dashboard: scripts/dispatch_workflows.ps1 and
+  # sql/dispatch_cron.sql). Only the first run of a UTC day collects; later ones stop here,
+  # because each collect publishes a daily snapshot and a second one would double that day.
+  # A manual run with force or named sources always collects.
+  gate:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      go: ${{ steps.check.outputs.go }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' && (inputs.force || inputs.sources != '') }}
+        run: |
+          if [ "$MANUAL" = "true" ]; then echo "go=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          today=$(date -u +%F)
+          ids=$(gh api -X GET "repos/$REPO/actions/workflows/collect.yml/runs" -f created=">=$today" \
+                -f per_page=50 --jq ".workflow_runs[] | select(.id != $RUN_ID) | .id")
+          for id in $ids; do
+            ran=$(gh api "repos/$REPO/actions/runs/$id/jobs" \
+                  --jq '[.jobs[] | select(.name == "collect" and .conclusion != "skipped")] | length')
+            if [ "$ran" -gt 0 ]; then
+              echo "Run $id already collected today ($today UTC); not collecting again."
+              echo "go=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "go=true" >> "$GITHUB_OUTPUT"
+
   collect:
+    needs: gate
+    if: needs.gate.outputs.go == 'true'
     runs-on: ubuntu-latest
     # The first run after a new bulk source lands (port_activity, ~6M rows)
     # backfills from a ~1 GB CSV; routine runs take a few minutes.
